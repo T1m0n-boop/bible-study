@@ -2,6 +2,17 @@
 import { useLanguage } from "./LanguageProvider";
 // Reuses the application's current language selection; English is the fallback.
 const RO: Record<string,string> = {
+  "Bold text": "Text îngroșat",
+  "Italic text": "Text cursiv",
+  "Custom background color": "Culoare de fundal personalizată",
+  "Custom text color": "Culoare de text personalizată",
+  "Slide background image (optional)": "Imagine de fundal pentru slide (opțional)",
+  "Background image URL": "Adresa imaginii de fundal",
+  "Dark overlay": "Strat de întunecare",
+  "Remove background image": "Elimină imaginea de fundal",
+  "Background image must be JPG, PNG or WebP and under 10 MB.": "Imaginea trebuie să fie JPG, PNG sau WebP, de maximum 10 MB.",
+  "Sign in before uploading an image.": "Autentifică-te înainte să încarci o imagine.",
+
   "Bible Study": "Studiu biblic",
   "Study Creator": "Creator de studii",
   "Study Editor": "Editor de studii",
@@ -53,6 +64,7 @@ const RO: Record<string,string> = {
   "Back to Home": "Înapoi la pagina principală",
   "Back to Dashboard": "Înapoi la panoul de control",
   "New studies always start blank. Save Draft keeps a browser copy you can resume manually. Save to Supabase creates a new study in the database and clears that browser draft.": "Studiile noi încep întotdeauna goale. Salvează ciorna în acest browser, pentru a o relua ulterior. Salvarea în Supabase creează studiul în baza de date și elimină ciorna locală.",
+  "Choose file": "Alege fișierul",
   "Upload image from computer": "Încarcă o imagine de pe dispozitiv",
   "JPG, PNG, WebP or GIF · maximum 10 MB. Uploaded images have public URLs.": "JPG, PNG, WebP sau GIF · maximum 10 MB. Imaginile încărcate au adrese URL publice.",
   "Uploading image...": "Se încarcă imaginea...",
@@ -67,7 +79,6 @@ const RO: Record<string,string> = {
   "Normal": "Normal",
   "Large": "Mare",
   "Extra large": "Foarte mare",
-  "Bold text": "Text îngroșat",
   "Background": "Fundal",
   "Text color": "Culoarea textului",
   "Notes for this block": "Notițe pentru acest bloc",

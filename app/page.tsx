@@ -51,14 +51,7 @@ export default function Home() {
           </p>
         </section>
 
-        <section className="mt-12 rounded-2xl border border-slate-200 bg-slate-100 p-6 sm:p-8">
-          <h2 className="text-xl font-bold">{t("home.leaderTitle")}</h2>
-          <p className="mt-2 text-slate-600">{t("home.leaderDescription")}</p>
-          <div className="mt-5 flex flex-wrap gap-3">
-            <Link href="/host/dashboard" className="inline-flex min-h-11 items-center justify-center rounded-lg bg-slate-900 px-5 py-2.5 font-semibold text-white hover:bg-slate-800">{t("home.leaderDashboard")}</Link>
-            <Link href="/host" className="inline-flex min-h-11 items-center justify-center rounded-lg border border-slate-300 bg-white px-5 py-2.5 font-semibold text-slate-800 hover:bg-slate-50">{t("home.createStudy")}</Link>
-          </div>
-        </section>
+
       </section>
       <footer className="border-t border-slate-200 bg-white px-4 py-6 text-center text-sm text-slate-500">{t("home.footer")}</footer>
     </main>

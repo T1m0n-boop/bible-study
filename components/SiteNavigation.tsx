@@ -10,7 +10,7 @@ type Access = { signedIn: boolean; leader: boolean; admin: boolean };
 
 export default function SiteNavigation() {
   const pathname = usePathname();
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
   const [mounted, setMounted] = useState(false);
   const [access, setAccess] = useState<Access>({ signedIn: false, leader: false, admin: false });
   const [menuOpen, setMenuOpen] = useState(false);
@@ -57,13 +57,11 @@ export default function SiteNavigation() {
 
   const links = [
     { href: "/", label: t("nav.home") },
-    { href: "/join", label: t("nav.join") },
     ...(access.signedIn ? [
       { href: "/participant/dashboard", label: t("nav.dashboard") },
-      { href: "/library", label: t("nav.myLibrary") },
+      ...(access.leader ? [{ href: "/host/dashboard", label: language === "ro" ? "Panoul leaderului" : "Leader Dashboard" }] : []),
     ] : []),
-    ...(access.leader ? [{ href: "/host/dashboard", label: t("nav.host") }] : []),
-    ...(access.admin ? [{ href: "/admin/leaders", label: t("nav.manageLeaders") }] : []),
+    ...(access.admin ? [{ href: "/admin/leaders", label: language === "ro" ? "Administrare" : "Admin" }] : []),
   ];
 
   function navLink(href: string, label: string) {

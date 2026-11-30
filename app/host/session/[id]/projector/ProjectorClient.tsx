@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "../../../../../lib/supabase";
+import { ProjectorPoll } from "../../../../../components/LivePoll";
 import { PresentationPreview, type PresentationContent } from "../../../../../components/PresentationBlocks";
 import { useLanguage } from "../../../../../components/LanguageProvider";
 
@@ -13,6 +14,7 @@ type Session = {
   session_name: string | null;
   status: "waiting" | "live" | "ended";
   current_block: number;
+  join_code: string;
 };
 type Study = { title: string; passage: string | null };
 type Question = { id: string; question_number: number; question_text: string };
@@ -27,7 +29,7 @@ type SupplementItem = {
 
 type Block = {
   id: string;
-  block_type: "question" | "slide" | "text" | "image";
+  block_type: "question" | "slide" | "text" | "image" | "poll";
   question_id: string | null;
   sort_order: number;
   content: PresentationContent | null;
@@ -49,7 +51,7 @@ export default function ProjectorClient() {
 
   const refreshPosition = useCallback(async () => {
     const { data, error: requestError } = await supabase.from("study_sessions")
-      .select("id, study_id, session_name, status, current_block")
+      .select("id, study_id, session_name, status, current_block, join_code")
       .eq("id", id).single();
     if (requestError || !data) {
       setError(requestError?.message ?? "Session not found");
@@ -64,7 +66,7 @@ export default function ProjectorClient() {
     let active = true;
     async function loadContent() {
       const { data: sessionData, error: sessionError } = await supabase.from("study_sessions")
-        .select("id, study_id, session_name, status, current_block")
+        .select("id, study_id, session_name, status, current_block, join_code")
         .eq("id", id).single();
       if (!active) return;
       if (sessionError || !sessionData) {
@@ -188,6 +190,13 @@ export default function ProjectorClient() {
             ? (ro ? "În așteptarea începerii sesiunii" : "Waiting for the session to start")
             : (ro ? "În așteptarea primului element" : "Waiting for the first block")}</p>
         </div>
+      ) : block.block_type === "poll" ? (
+        <ProjectorPoll
+  joinCode={session?.join_code ?? ""}
+  blockId={block.id}
+  question={block.content?.title ?? ""}
+  options={block.content?.pollOptions ?? []}
+/>
       ) : block.block_type === "question" ? (
         <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-12 text-center sm:px-16 sm:py-16">
           <p className="mb-8 text-xl font-semibold uppercase tracking-widest text-indigo-300">

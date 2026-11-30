@@ -5,6 +5,7 @@ import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "../../../../lib/supabase";
 import { useLanguage } from "../../../../components/LanguageProvider";
+import { LeaderPoll } from "../../../../components/LivePoll";
 import { PresentationPreview, type PresentationContent } from "../../../../components/PresentationBlocks";
 
 type Session = {
@@ -30,7 +31,7 @@ type SupplementItem = {
 
 type ContentBlock = {
   id: string;
-  block_type: "question" | "slide" | "text" | "image";
+  block_type: "question" | "slide" | "text" | "image" | "poll";
   sort_order: number;
   question_id: string | null;
   content: PresentationContent | null;
@@ -53,7 +54,8 @@ export default function SessionControlClient() {
   const [study, setStudy] = useState<Study | null>(null);
   const [questions, setQuestions] = useState<Question[]>([]);
   const [blocks, setBlocks] = useState<ContentBlock[]>([]);
-  const [notesOpen, setNotesOpen] = useState(true);
+  const [skippedPositions, setSkippedPositions] = useState<number[]>([]);
+  const [notesOpen, setNotesOpen] = useState(false);
   const [participants, setParticipants] = useState<ParticipantStatus[]>([]);
   const [supplements, setSupplements] = useState<SupplementItem[]>([]);
   const [supplementError, setSupplementError] = useState("");
@@ -63,6 +65,11 @@ export default function SessionControlClient() {
   const [error, setError] = useState("");
   const [participantError, setParticipantError] = useState("");
   const [lastRefresh, setLastRefresh] = useState<Date | null>(null);
+
+  const loadSkipped = useCallback(async () => {
+    const { data, error: lookupError } = await supabase.rpc("get_session_skipped_blocks", { p_session_id: sessionId });
+    if (!lookupError && Array.isArray(data)) setSkippedPositions(data.filter((position): position is number => typeof position === "number"));
+  }, [sessionId]);
 
   const loadParticipants = useCallback(async () => {
     const { data, error: lookupError } = await supabase.rpc(
@@ -172,6 +179,7 @@ export default function SessionControlClient() {
 
     void loadSession();
     void loadSupplements();
+    void loadSkipped();
     return () => { active = false; };
   }, [sessionId, loadSupplements]);
 
@@ -220,12 +228,20 @@ export default function SessionControlClient() {
 
   const jumpToBlock = useCallback(async (next: number) => {
     if (!session || saving || session.status !== "live") return;
-    if (!Number.isInteger(next) || next < 0 || next > blocks.length || next === session.current_block) return;
+    // Normal Previous/Next bypasses previously skipped items rather than
+    // accidentally presenting them again. Explicit overview jumps do not skip.
+    let destination = next;
+    if (Math.abs(next - session.current_block) === 1) {
+      const direction = next > session.current_block ? 1 : -1;
+      while (skippedPositions.includes(destination)) destination += direction;
+    }
+    if (!Number.isInteger(destination) || destination < 0 || destination > blocks.length || destination === session.current_block) return;
     setSaving(true);
     setError("");
+    const isAdjacent = Math.abs(destination - session.current_block) === 1;
     const { data, error: navigationError } = await supabase.rpc(
-      "leader_set_current_block",
-      { p_session_id: session.id, p_expected_block: session.current_block, p_new_block: next }
+      isAdjacent ? "leader_set_current_block" : "leader_jump_to_block",
+      { p_session_id: session.id, p_expected_block: session.current_block, p_new_block: destination }
     );
     if (navigationError || !data || typeof data.current_block !== "number") {
       setError(navigationError?.message ?? "Could not change the presentation position. Refresh and retry.");
@@ -236,7 +252,34 @@ export default function SessionControlClient() {
       void loadParticipants();
     }
     setSaving(false);
-  }, [session, saving, blocks.length, loadParticipants]);
+  }, [session, saving, blocks.length, skippedPositions, loadParticipants]);
+
+  async function skipNextBlock() {
+    if (!session || saving || session.status !== "live" || session.current_block >= blocks.length) return;
+    setSaving(true); setError("");
+    const { data, error: skipError } = await supabase.rpc("leader_skip_next_block", {
+      p_session_id: session.id, p_expected_block: session.current_block,
+    });
+    if (skipError || !data || typeof data.current_block !== "number") {
+      setError(skipError?.message ?? (language === "ro" ? "Nu s-a putut sări peste bloc." : "Could not skip block."));
+    } else {
+      setSession(old => old?.id === session.id ? { ...old, current_block: data.current_block, current_question: data.current_question } : old);
+      await loadSkipped();
+      void loadParticipants();
+    }
+    setSaving(false);
+  }
+
+  async function restoreSkipped(position: number) {
+    if (!session || saving || session.status !== "live") return;
+    setSaving(true); setError("");
+    const { error: restoreError } = await supabase.rpc("leader_restore_skipped_block", {
+      p_session_id: session.id, p_position: position,
+    });
+    if (restoreError) setError(restoreError.message);
+    else await loadSkipped();
+    setSaving(false);
+  }
 
   function navigateBlock(delta: -1 | 1) {
     void jumpToBlock((session?.current_block ?? 0) + delta);
@@ -274,6 +317,7 @@ export default function SessionControlClient() {
   const blockLabel = (block: ContentBlock) => block.block_type === "question"
     ? `${language === "ro" ? "Întrebarea" : "Question"} ${questions.find(q => q.id === block.question_id)?.question_number ?? ""}`
     : block.block_type === "slide" ? (language === "ro" ? "Diapozitiv" : "Slide")
+    : block.block_type === "poll" ? (language === "ro" ? "Sondaj" : "Poll")
     : block.block_type === "text" ? (language === "ro" ? "Text" : "Text")
     : (language === "ro" ? "Imagine" : "Image");
   const total = questions.length;
@@ -312,19 +356,17 @@ export default function SessionControlClient() {
             className="flex w-full items-center justify-between gap-4 text-left"
           >
             <span>
-              <span className="block text-xl font-bold">{language === "ro" ? "Notițe pentru conducător" : "Leader Notes"}</span>
-              <span className="mt-1 block text-sm text-slate-500">{language === "ro" ? "Doar pentru conducător · nu sunt afișate participanților" : "For the leader only · not shown to participants"}</span>
+              <span className="block text-xl font-bold">{language === "ro" ? "Notițe pentru leader" : "Leader Notes"}</span>
+              <span className="mt-1 block text-sm text-slate-500">{language === "ro" ? "Doar pentru leader · nu sunt afișate participanților" : "For the leader only · not shown to participants"}</span>
             </span>
             <span className="shrink-0 text-sm font-semibold text-indigo-700">{notesOpen ? (language === "ro" ? "Ascunde ▲" : "Hide ▲") : (language === "ro" ? "Arată ▼" : "Show ▼")}</span>
           </button>
           {notesOpen && (
             <div id="private-leader-notes" className="mt-5 space-y-5 border-t border-slate-200 pt-5">
-              <div>
+              {study.leader_notes?.trim() && <div>
                 <h3 className="font-semibold text-indigo-800">{language === "ro" ? "Notițe generale" : "General study notes"}</h3>
-                <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-slate-800">
-                  {study.leader_notes?.trim() || (language === "ro" ? "Nu există notițe generale pentru acest studiu." : "No general notes added for this study.")}
-                </p>
-              </div>
+                <p className="mt-2 whitespace-pre-wrap break-words text-sm leading-6 text-slate-800">{study.leader_notes}</p>
+              </div>}
               <div className="border-t border-slate-200 pt-4">
                 <h3 className="font-semibold text-indigo-800">
                   {current > 0 && activeQuestion
@@ -369,7 +411,7 @@ export default function SessionControlClient() {
               {activeBlock ? (
                 <div className="mt-4 rounded-lg bg-white p-4">
                   <p className="text-sm font-semibold text-indigo-700">{blockLabel(activeBlock)}</p>
-                  {activeIsQuestion ? (
+                  {activeBlock.block_type === "poll" ? <LeaderPoll sessionId={session.id} joinCode={session.join_code} blockId={activeBlock.id} question={activeBlock.content?.title ?? ""} options={activeBlock.content?.pollOptions ?? []} /> : activeIsQuestion ? (
                     <p className="mt-2 whitespace-pre-wrap">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</p>
                   ) : (
                     <PresentationPreview
@@ -385,61 +427,7 @@ export default function SessionControlClient() {
                 </div>
               ) : <p className="mt-3 text-slate-600">{language === "ro" ? "Niciun conținut prezentat încă." : "No content presented yet."}</p>}
               {upcomingBlock && <p className="mt-4 text-sm">{language === "ro" ? "Urmează" : "Up next"}: <strong>{blockLabel(upcomingBlock)}{upcomingBlock.content?.title ? ` · ${upcomingBlock.content.title}` : ""}</strong></p>}
-              <div className="mt-4 flex flex-wrap gap-3">
-                <button type="button" disabled={saving || blockPosition === 0} onClick={() => void navigateBlock(-1)} className="rounded-lg border border-indigo-500 bg-white px-5 py-3 font-medium text-indigo-800 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>
-                <button type="button" disabled={saving || blockPosition >= blocks.length} onClick={() => void navigateBlock(1)} className="rounded-lg bg-indigo-600 px-5 py-3 font-medium text-white disabled:opacity-40">{language === "ro" ? "Prezintă următorul" : "Present next"} →</button>
-              </div>
-              <p className="mt-3 text-xs text-slate-600">{language === "ro" ? "Comenzi rapide: ← / → sau Page Up / Page Down (când nu editezi un câmp)." : "Keyboard shortcuts: ← / → or Page Up / Page Down (when not editing a field)."}</p>
-              <div className="mt-5 rounded-xl border border-indigo-200 bg-white p-4">
-                <div className="flex items-center justify-between gap-2">
-                  <h3 className="font-semibold">{language === "ro" ? "Cuprinsul prezentării" : "Presentation overview"}</h3>
-                  <span className="text-xs text-slate-500">{blocks.length} {language === "ro" ? "elemente" : "blocks"}</span>
-                </div>
-                <p className="mt-1 text-xs text-slate-500">{language === "ro" ? "Selectează un element pentru a-l prezenta imediat tuturor participanților." : "Select a block to present it immediately to all participants."}</p>
-                <div className="mt-3 max-h-96 space-y-2 overflow-y-auto pr-1">
-                  <button type="button" disabled={saving} onClick={() => void jumpToBlock(0)} aria-current={blockPosition === 0 ? "step" : undefined}
-                    className={`w-full rounded-lg border px-3 py-2 text-left text-sm disabled:opacity-50 ${blockPosition === 0 ? "border-indigo-600 bg-indigo-100 font-semibold text-indigo-900" : "border-slate-200 hover:bg-slate-50"}`}>
-                    {language === "ro" ? "Înainte de primul element" : "Before first block"}
-                  </button>
-                  {blocks.map((block, index) => {
-                    const position = index + 1;
-                    const title = block.block_type === "question"
-                      ? questions.find(q => q.id === block.question_id)?.question_text
-                      : (block.content?.title || block.content?.body);
-                    return (
-                      <button key={block.id} type="button" disabled={saving} onClick={() => void jumpToBlock(position)}
-                        aria-current={blockPosition === position ? "step" : undefined}
-                        className={`flex w-full items-start gap-3 rounded-lg border px-3 py-3 text-left text-sm disabled:opacity-50 ${blockPosition === position ? "border-indigo-600 bg-indigo-100 text-indigo-900" : "border-slate-200 bg-white hover:bg-slate-50"}`}>
-                        <span className="w-7 shrink-0 text-center font-semibold">{position}</span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block font-semibold">{blockLabel(block)}</span>
-                          <span className="mt-1 block truncate text-xs text-slate-600">{title || (language === "ro" ? "Fără titlu" : "Untitled")}</span>
-                        </span>
-                        {blockPosition === position && <span className="shrink-0 text-xs font-semibold">{language === "ro" ? "Acum" : "Now"}</span>}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-              {activeIsQuestion && <p className="mt-3 text-sm text-slate-600">{ready} / {online.length} {language === "ro" ? "participanți online pregătiți" : "online participants ready"}</p>}
-            </div>
-          )}
-
-          {session.status === "live" && (
-            <button type="button" disabled={saving}
-              onClick={() => void updateSession({ status: "ended" })}
-              className="mt-6 rounded-lg border border-red-500 px-5 py-3 font-medium text-red-600 disabled:opacity-50">
-              {t("hostSession.endSession")}
-            </button>
-          )}
-
-          {session.status === "ended" && (
-            <p className="mt-6 font-medium text-slate-600">{t("hostSession.sessionEnded")}</p>
-          )}
-          {error && <p role="alert" className="mt-5 text-red-600">{error}</p>}
-        </section>
-
-        <section className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
+              {activeIsQuestion && (        <section className="mt-4 rounded-xl border border-indigo-200 bg-white p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
               <h2 className="text-xl font-bold">{t("hostSession.supplements")}</h2>
@@ -453,11 +441,11 @@ export default function SessionControlClient() {
             </button>
           </div>
           {supplementError && <p role="alert" className="mt-4 text-sm text-red-600">{supplementError}</p>}
-          {supplements.length === 0 && !supplementError && (
+          {(!activeIsQuestion || !supplements.some(item => item.question_id === activeBlock?.question_id)) && !supplementError && (
             <p className="mt-4 text-sm text-slate-500">{t("hostSession.noSupplements")}</p>
           )}
           <div className="mt-5 space-y-5">
-            {questions.filter(q => supplements.some(item => item.question_id === q.id)).map(question => {
+            {questions.filter(q => activeIsQuestion && q.id === activeBlock?.question_id && supplements.some(item => item.question_id === q.id)).map(question => {
               const questionItems = supplements.filter(item => item.question_id === question.id);
               const isQuestionVisible = session.status === "live" && blocks.some(b => b.block_type === "question" && b.question_id === question.id && b.sort_order < blockPosition);
               return <div key={question.id} className="rounded-xl border border-slate-200 bg-slate-50 p-4">
@@ -493,7 +481,67 @@ export default function SessionControlClient() {
               </div>;
             })}
           </div>
+        </section>)}
+              <div className="mt-4 flex flex-wrap gap-3">
+                <button type="button" disabled={saving || blockPosition === 0} onClick={() => void navigateBlock(-1)} className="rounded-lg border border-indigo-500 bg-white px-5 py-3 font-medium text-indigo-800 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>
+                <button type="button" disabled={saving || blockPosition >= blocks.length} onClick={() => void navigateBlock(1)} className="rounded-lg bg-indigo-600 px-5 py-3 font-medium text-white disabled:opacity-40">{language === "ro" ? "Prezintă următorul" : "Present next"} →</button>
+                <button type="button" disabled={saving || blockPosition >= blocks.length} onClick={() => void skipNextBlock()} className="rounded-lg border border-amber-500 bg-white px-5 py-3 font-medium text-amber-900 disabled:opacity-40">{language === "ro" ? "Sari peste următorul" : "Skip next"} ↷</button>
+              </div>
+              <p className="mt-3 text-xs text-slate-600">{language === "ro" ? "Comenzi rapide: ← / → sau Page Up / Page Down (când nu editezi un câmp)." : "Keyboard shortcuts: ← / → or Page Up / Page Down (when not editing a field)."}</p>
+              <div className="mt-5 rounded-xl border border-indigo-200 bg-white p-4">
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="font-semibold">{language === "ro" ? "Cuprinsul prezentării" : "Presentation overview"}</h3>
+                  <span className="text-xs text-slate-500">{blocks.length} {language === "ro" ? "elemente" : "blocks"}</span>
+                </div>
+                <p className="mt-1 text-xs text-slate-500">{language === "ro" ? "Alege orice întrebare sau slide. Elementele dintre poziția actuală și cea selectată rămân neprezentate, dar pot fi folosite mai târziu." : "Select any question or slide. Blocks between the current position and the chosen one stay unrevealed and can still be presented later."}</p>
+                {skippedPositions.length > 0 && <div className="mt-3 flex flex-wrap gap-2" aria-label={language === "ro" ? "Blocuri omise" : "Skipped blocks"}>
+                  {skippedPositions.map(position => <button key={position} type="button" disabled={saving} onClick={() => void restoreSkipped(position)} className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-900 disabled:opacity-40">{language === "ro" ? `Restabilește blocul ${position}` : `Restore block ${position}`}</button>)}
+                </div>}
+                <div className="mt-3 max-h-96 space-y-2 overflow-y-auto pr-1">
+                  <button type="button" disabled={saving} onClick={() => void jumpToBlock(0)} aria-current={blockPosition === 0 ? "step" : undefined}
+                    className={`w-full rounded-lg border px-3 py-2 text-left text-sm disabled:opacity-50 ${blockPosition === 0 ? "border-indigo-600 bg-indigo-100 font-semibold text-indigo-900" : "border-slate-200 hover:bg-slate-50"}`}>
+                    {language === "ro" ? "Înainte de primul element" : "Before first block"}
+                  </button>
+                  {blocks.map((block, index) => {
+                    const position = index + 1;
+                    const title = block.block_type === "question"
+                      ? questions.find(q => q.id === block.question_id)?.question_text
+                      : (block.content?.title || block.content?.body);
+                    return (
+                      <button key={block.id} type="button" disabled={saving || skippedPositions.includes(position)} title={skippedPositions.includes(position) ? (language === "ro" ? "Restabilește mai întâi acest bloc" : "Restore this block first") : undefined} onClick={() => void jumpToBlock(position)}
+                        aria-current={blockPosition === position ? "step" : undefined}
+                        className={`flex w-full items-start gap-3 rounded-lg border px-3 py-3 text-left text-sm disabled:opacity-50 ${blockPosition === position ? "border-indigo-600 bg-indigo-100 text-indigo-900" : "border-slate-200 bg-white hover:bg-slate-50"}`}>
+                        <span className="w-7 shrink-0 text-center font-semibold">{position}</span>
+                        <span className="min-w-0 flex-1">
+                          <span className="block font-semibold">{blockLabel(block)}</span>
+                          <span className="mt-1 block truncate text-xs text-slate-600">{title || (language === "ro" ? "Fără titlu" : "Untitled")}</span>
+                        </span>
+                        {skippedPositions.includes(position) && <span className="shrink-0 text-xs font-semibold text-amber-800">{language === "ro" ? "Omis" : "Skipped"}</span>}
+                        {blockPosition === position && <span className="shrink-0 text-xs font-semibold">{language === "ro" ? "Acum" : "Now"}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              {activeIsQuestion && <p className="mt-3 text-sm text-slate-600">{ready} / {online.length} {language === "ro" ? "participanți online pregătiți" : "online participants ready"}</p>}
+            </div>
+          )}
+
+          {session.status === "live" && (
+            <button type="button" disabled={saving}
+              onClick={() => void updateSession({ status: "ended" })}
+              className="mt-6 rounded-lg border border-red-500 px-5 py-3 font-medium text-red-600 disabled:opacity-50">
+              {t("hostSession.endSession")}
+            </button>
+          )}
+
+          {session.status === "ended" && (
+            <p className="mt-6 font-medium text-slate-600">{t("hostSession.sessionEnded")}</p>
+          )}
+          {error && <p role="alert" className="mt-5 text-red-600">{error}</p>}
         </section>
+
+
 
         <section className="mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
           <div className="flex flex-wrap items-start justify-between gap-3">

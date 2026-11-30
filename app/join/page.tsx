@@ -35,9 +35,17 @@ export default function JoinStudyPage() {
     setErrorKey("");
     try {
       const { data, error: lookupError } = await supabase.rpc("get_participant_session", { p_join_code: code });
-      if (lookupError) { setErrorKey("join.lookupFailed"); return; }
-      const session = data as ParticipantSession | null;
-      if (!session) { setErrorKey("join.notFound"); return; }
+      const session = !lookupError ? (data as ParticipantSession | null) : null;
+      if (!session) {
+        const quiz = await supabase.rpc("quiz_public_info",{p_code:code});
+        if (!quiz.error && quiz.data) {
+          try { localStorage.setItem(`bible-quiz-name-${code}`,name); } catch {}
+          router.push(`/quiz/${code}`);
+          return;
+        }
+        setErrorKey(lookupError ? "join.lookupFailed" : "join.notFound");
+        return;
+      }
       localStorage.setItem(`bible-study-participant-${session.session_id}`, name);
       sessionStorage.setItem(`bible-study-code-${session.session_id}`, code);
       router.push(`/join/${code}`);

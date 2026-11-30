@@ -5,9 +5,11 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "../../lib/supabase";
+import { useLanguage } from "../../components/LanguageProvider";
 
 export default function ParticipantLoginPage() {
   const router = useRouter();
+  const { language } = useLanguage();
 
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -144,6 +146,14 @@ export default function ParticipantLoginPage() {
                 >
                   {showPassword ? "Hide" : "Show"}
                 </button>
+              </div>
+              <div className="mt-3 text-right">
+                <Link
+                  href="/forgot-password"
+                  className="inline-flex min-h-10 items-center rounded-md px-2 text-sm font-semibold text-indigo-700 underline underline-offset-4 hover:text-indigo-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  {language === "ro" ? "Ai uitat parola?" : "Forgot password?"}
+                </Link>
               </div>
             </div>
 

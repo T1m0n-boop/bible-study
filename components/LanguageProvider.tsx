@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { translations, type Language, type TranslationKey } from "../lib/i18n";
+import { supabase } from "../lib/supabase";
 
 const STORAGE_KEY = "bible-study-language";
 const LANGUAGE_EVENT = "bible-study-language-change";
@@ -55,6 +56,27 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     document.documentElement.lang = language;
   }, [language]);
 
+  // A signed-in account's preferred language follows it across devices.
+  // Guests retain the existing per-browser localStorage behavior.
+  useEffect(() => {
+    let mounted = true;
+    const applyPreference = (preferred: unknown) => {
+      if (!mounted || (preferred !== "en" && preferred !== "ro")) return;
+      fallbackLanguage = preferred;
+      try { window.localStorage.setItem(STORAGE_KEY, preferred); } catch {}
+      window.dispatchEvent(new Event(LANGUAGE_EVENT));
+    };
+    void supabase.auth.getUser().then(({ data }) => {
+      applyPreference(data.user?.user_metadata?.preferred_language);
+    });
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (event === "SIGNED_IN" || event === "USER_UPDATED") {
+        applyPreference(session?.user?.user_metadata?.preferred_language);
+      }
+    });
+    return () => { mounted = false; subscription.unsubscribe(); };
+  }, []);
+
   function setLanguage(next: Language) {
     fallbackLanguage = next;
     try {
@@ -63,6 +85,11 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
       // The language still changes in this tab.
     }
     window.dispatchEvent(new Event(LANGUAGE_EVENT));
+    // Persist only when the user explicitly changes the language.
+    // Never call a Supabase method from an auth-state callback.
+    void supabase.auth.getUser().then(({ data }) => {
+      if (data.user) void supabase.auth.updateUser({ data: { preferred_language: next } });
+    });
   }
 
   function t(key: TranslationKey) {

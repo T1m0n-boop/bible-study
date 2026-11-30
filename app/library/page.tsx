@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { supabase } from "../../lib/supabase";
 import { useLanguage } from "../../components/LanguageProvider";
+import StudyAfterSessionPanel from "../../components/StudyAfterSessionPanel";
 import { downloadStudyPdf, downloadStudyDocx, type ExportStudy } from "../../lib/studyExport";
 
 type SavedStudy = {
@@ -57,7 +58,7 @@ function formatDate(value: string, language: "en" | "ro") {
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? language === "ro" ? "Dată necunoscută" : "Unknown date"
-    : date.toLocaleString(language === "ro" ? "ro-RO" : "en-US");
+    : date.toLocaleString(language === "ro" ? "ro-RO" : "en-GB");
 }
 
 function groupArchivedNotes(
@@ -116,6 +117,12 @@ export default function StudyLibraryPage() {
   const [exportFormats, setExportFormats] = useState<Record<string, "mobile" | "a4" | "docx" | "txt">>({});
   const [exporting, setExporting] = useState<string | null>(null);
   const [exportError, setExportError] = useState("");
+  const [deletingStudy, setDeletingStudy] = useState<string | null>(null);
+  const [deletionError, setDeletionError] = useState("");
+  const [libraryQuery, setLibraryQuery] = useState("");
+  const [librarySort, setLibrarySort] = useState<"recent" | "oldest" | "title">("recent");
+  const [statusFilter, setStatusFilter] = useState<"all" | "live" | "ended" | "waiting">("all");
+
 
   // Track pending saves so rapid typing does not
   // overwrite newer changes with older requests.
@@ -327,10 +334,17 @@ export default function StudyLibraryPage() {
       throw new Error(t("library.exportSaveError"));
     }
 
+    const { data: reflectionResult, error: reflectionError } = await supabase.rpc("get_my_study_reflection", { p_session_id: study.sessionId });
+    if (reflectionError) throw reflectionError;
+    const reflection = {
+      standout: typeof reflectionResult?.standout === "string" ? reflectionResult.standout : "",
+      application: typeof reflectionResult?.application === "string" ? reflectionResult.application : "",
+      prayer: typeof reflectionResult?.prayer === "string" ? reflectionResult.prayer : "",
+    };
     if (format !== "txt") {
       const exportStudy: ExportStudy = {
-        title: study.title, passage: study.passage, sessionName: study.sessionName, sessionId: study.sessionId,
-        notes: study.notes.map(note => ({
+        title: study.title, passage: study.passage, sessionName: study.sessionName, sessionId: study.sessionId, archivedAt: study.archivedAt,
+        reflection, notes: study.notes.map(note => ({
           question_number: note.question_number, question_text: note.question_text,
           note_text: latestNotes.current[note.id] ?? note.note_text,
           table_config: note.table_config, table_answers: latestAnswers.current[note.id] ?? note.table_answers,
@@ -346,6 +360,7 @@ export default function StudyLibraryPage() {
       study.title,
       study.passage || "",
       study.sessionName || t("library.defaultSession"),
+      `${language === "ro" ? "Arhivat la" : "Archived on"}: ${new Intl.DateTimeFormat("en-GB", {day:"2-digit",month:"2-digit",year:"numeric"}).format(new Date(study.archivedAt))}`,
       t("library.exportTitle"),
       "",
       ...study.notes.flatMap((note) => [
@@ -363,6 +378,13 @@ export default function StudyLibraryPage() {
         ] : []),
         "",
       ]),
+      ...(Object.values(reflection).some(value => value.trim()) ? [
+        language === "ro" ? "Reflecțiile mele" : "My reflections", "",
+        ...([ [language === "ro" ? "Ce mi-a atras atenția?" : "What stood out to me?", reflection.standout],
+               [language === "ro" ? "Ce voi pune în practică?" : "What will I put into practice?", reflection.application],
+               [language === "ro" ? "De ținut minte sau adus în rugăciune" : "Remember or pray about", reflection.prayer]
+        ] as [string,string][]).filter(([,value]) => value.trim()).flatMap(([heading,value]) => [heading,value,""])
+      ] : []),
     ];
 
     const file = new Blob(
@@ -388,28 +410,62 @@ export default function StudyLibraryPage() {
     }
   }
 
+  async function deletePersonalStudy(sessionId: string, archived: boolean) {
+    const confirmation = language === "ro"
+      ? "Ștergi definitiv acest studiu și notițele lui din biblioteca ta? Aceasta nu șterge sesiunea leaderului și nu poate fi anulată."
+      : "Permanently remove this study and its notes from your library? The leader's session will not be deleted. This cannot be undone.";
+    if (deletingStudy || !window.confirm(confirmation)) return;
+    setDeletionError("");
+    setDeletingStudy(sessionId);
+    try {
+      if (archived) {
+        const matching = archivedStudies.find(item => item.sessionId === sessionId);
+        if (matching) {
+          for (const note of matching.notes) {
+            if (saveTimers.current[note.id]) {
+              clearTimeout(saveTimers.current[note.id]);
+              delete saveTimers.current[note.id];
+            }
+            // Wait for already running edits before deleting this archive.
+            if (saveQueue.current[note.id]) await saveQueue.current[note.id];
+          }
+        }
+      }
+      const { error: deleteError } = await supabase.rpc("delete_my_library_study", {
+        p_session_id: sessionId, p_archived: archived,
+      });
+      if (deleteError) throw new Error(deleteError.message);
+      const { error: reflectionDeleteError } = await supabase.rpc("delete_my_study_reflection", { p_session_id: sessionId });
+      if (reflectionDeleteError) throw new Error(reflectionDeleteError.message);
+      if (archived) {
+        setArchivedStudies(previous => previous.filter(study => study.sessionId !== sessionId));
+        if (expandedArchive === sessionId) setExpandedArchive(null);
+      } else setStudies(previous => previous.filter(study => study.session_id !== sessionId));
+    } catch (caught) {
+      setDeletionError(caught instanceof Error ? caught.message : "Could not delete the study.");
+    } finally { setDeletingStudy(null); }
+  }
+
   function statusLabel(status: SavedStudy["status"]) {
     if (status === "live") return t("library.live");
     if (status === "ended") return t("library.completed");
     return t("library.waiting");
   }
 
+  const needle = libraryQuery.trim().toLocaleLowerCase();
+  const filteredAvailable = studies.filter(item =>
+    (statusFilter === "all" || item.status === statusFilter) &&
+    [item.study_title, item.session_name, item.passage].some(value => (value ?? "").toLocaleLowerCase().includes(needle))
+  ).sort((a, b) => librarySort === "title"
+    ? a.study_title.localeCompare(b.study_title)
+    : librarySort === "oldest" ? a.updated_at.localeCompare(b.updated_at) : b.updated_at.localeCompare(a.updated_at));
+  const filteredArchived = archivedStudies.filter(item =>
+    [item.title, item.sessionName, item.passage].some(value => (value ?? "").toLocaleLowerCase().includes(needle))
+  ).sort((a,b) => librarySort === "title" ? a.title.localeCompare(b.title)
+    : librarySort === "oldest" ? a.archivedAt.localeCompare(b.archivedAt) : b.archivedAt.localeCompare(a.archivedAt));
+
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-5">
-          <Link
-            href="/"
-            className="text-xl font-bold text-indigo-700"
-          >{t("app.title")}</Link>
-
-          <Link
-            href="/join"
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-          >{t("library.join")}</Link>
-        </div>
-      </header>
-
       <div className="mx-auto max-w-5xl px-6 py-10">
         <h1 className="text-3xl font-bold">{t("library.title")}</h1>
 
@@ -450,9 +506,25 @@ export default function StudyLibraryPage() {
         )}
 
         {exportError && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-red-700">{exportError}</p>}
+        {deletionError && <p role="alert" className="mt-4 rounded-lg bg-red-50 p-3 text-red-700">{deletionError}</p>}
 
         {!loading && signedIn && !error && (
           <>
+            <div className="mt-7 grid gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-3">
+              <label className="text-sm font-medium text-slate-700">{language === "ro" ? "Caută în bibliotecă" : "Search library"}
+                <input type="search" value={libraryQuery} onChange={event => setLibraryQuery(event.target.value)} placeholder={language === "ro" ? "Titlu, pasaj, sesiune…" : "Title, passage, session…"} className="mt-1 w-full rounded-lg border border-slate-300 p-2" />
+              </label>
+              <label className="text-sm font-medium text-slate-700">{language === "ro" ? "Ordonează" : "Sort by"}
+                <select value={librarySort} onChange={event => setLibrarySort(event.target.value as typeof librarySort)} className="mt-1 w-full rounded-lg border border-slate-300 p-2">
+                  <option value="recent">{language === "ro" ? "Cele mai recente" : "Newest first"}</option><option value="oldest">{language === "ro" ? "Cele mai vechi" : "Oldest first"}</option><option value="title">{language === "ro" ? "Titlu A–Z" : "Title A–Z"}</option>
+                </select>
+              </label>
+              <label className="text-sm font-medium text-slate-700">{language === "ro" ? "Starea studiilor disponibile" : "Available study status"}
+                <select value={statusFilter} onChange={event => setStatusFilter(event.target.value as typeof statusFilter)} className="mt-1 w-full rounded-lg border border-slate-300 p-2">
+                  <option value="all">{language === "ro" ? "Toate" : "All"}</option><option value="live">{language === "ro" ? "În desfășurare" : "Live"}</option><option value="ended">{language === "ro" ? "Încheiate" : "Completed"}</option><option value="waiting">{language === "ro" ? "În așteptare" : "Waiting"}</option>
+                </select>
+              </label>
+            </div>
             <section className="mt-10">
               <h2 className="text-2xl font-bold">{t("library.available")}</h2>
 
@@ -467,9 +539,11 @@ export default function StudyLibraryPage() {
                     className="mt-4 inline-block font-medium text-indigo-700 hover:underline"
                   >{t("library.join")}</Link>
                 </div>
+              ) : filteredAvailable.length === 0 ? (
+                <p className="mt-5 rounded-xl border bg-white p-5 text-slate-600">{language === "ro" ? "Niciun studiu nu corespunde filtrelor." : "No studies match your filters."}</p>
               ) : (
                 <div className="mt-5 space-y-5">
-                  {studies.map((study) => (
+                  {filteredAvailable.map((study) => (
                     <article
                       key={study.session_id}
                       className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
@@ -514,6 +588,11 @@ export default function StudyLibraryPage() {
                         )}`}
                         className="mt-6 inline-block rounded-lg bg-indigo-600 px-5 py-3 font-medium text-white hover:bg-indigo-700"
                       >{t("library.openStudy")}</Link>
+                      <button type="button" disabled={deletingStudy !== null}
+                        onClick={() => void deletePersonalStudy(study.session_id, false)}
+                        className="ml-3 mt-4 rounded-lg border border-red-300 px-4 py-3 font-medium text-red-700 disabled:opacity-40">
+                        {deletingStudy === study.session_id ? (language === "ro" ? "Se șterge…" : "Deleting…") : (language === "ro" ? "Șterge din bibliotecă" : "Delete from Library")}
+                      </button>
                     </article>
                   ))}
                 </div>
@@ -529,9 +608,11 @@ export default function StudyLibraryPage() {
                 <div className="mt-5 rounded-xl border border-slate-200 bg-white p-6">
                   <p className="text-slate-600">{t("library.noArchived")}</p>
                 </div>
+              ) : filteredArchived.length === 0 ? (
+                <p className="mt-5 rounded-xl border bg-white p-5 text-slate-600">{language === "ro" ? "Niciun studiu arhivat nu corespunde căutării." : "No archived studies match your search."}</p>
               ) : (
                 <div className="mt-5 space-y-5">
-                  {archivedStudies.map((study) => {
+                  {filteredArchived.map((study) => {
                     const expanded =
                       expandedArchive === study.sessionId;
 
@@ -607,10 +688,16 @@ export default function StudyLibraryPage() {
                               {exporting === study.sessionId ? t("library.exporting") : t("library.export")}
                             </button>
                           </div>
+                          <button type="button" disabled={deletingStudy !== null}
+                            onClick={() => void deletePersonalStudy(study.sessionId, true)}
+                            className="rounded-lg border border-red-300 px-4 py-3 font-medium text-red-700 disabled:opacity-40">
+                            {deletingStudy === study.sessionId ? (language === "ro" ? "Se șterge…" : "Deleting…") : (language === "ro" ? "Șterge din bibliotecă" : "Delete from Library")}
+                          </button>
                         </div>
 
                         {expanded && (
                           <div className="mt-6 space-y-5 border-t border-slate-200 pt-6">
+                            <StudyAfterSessionPanel key={study.sessionId} sessionId={study.sessionId} />
                             {study.notes.map((note) => {
                               const saveStatus =
                                 saveStatuses[note.id];

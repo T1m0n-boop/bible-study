@@ -7,6 +7,8 @@ import Link from "next/link";
 import type { User } from "@supabase/supabase-js";
 import { supabase } from "../../../lib/supabase";
 import { useLanguage } from "../../../components/LanguageProvider";
+import { downloadStudyPdf, downloadStudyDocx, type ExportStudy } from "../../../lib/studyExport";
+import { ParticipantPoll } from "../../../components/LivePoll";
 import { PresentationPreview, type PresentationContent } from "../../../components/PresentationBlocks";
 
 type TableConfig = { headers: [string, string]; rows: string[] };
@@ -26,7 +28,7 @@ type Question = {
 type TableAnswers = Record<string, Record<string, string>>;
 type PresentedBlock = {
   id: string;
-  type: "question" | "slide" | "image" | "text";
+  type: "question" | "slide" | "image" | "text" | "poll";
   position: number;
   question_id: string | null;
   content: PresentationContent;
@@ -66,7 +68,10 @@ function getOrCreateParticipantToken(sessionId: string): string {
 }
 
 function ParticipantStudyContent() {
-  const { t } = useLanguage();
+  const { t, language } = useLanguage();
+  const [exportFormatOpen, setExportFormatOpen] = useState(false);
+  const [exportBusy, setExportBusy] = useState(false);
+  const [exportError, setExportError] = useState("");
   const params = useParams<{ code: string }>();
   const code = params.code.toUpperCase();
   const [session, setSession] = useState<ParticipantSession | null>(null);
@@ -84,6 +89,10 @@ function ParticipantStudyContent() {
   const [user, setUser] = useState<User | null>(null);
   const [accountReady, setAccountReady] = useState(false);
   const [saveStatus, setSaveStatus] = useState("");
+  const [isOnline, setIsOnline] = useState(true);
+  const [backupWarning, setBackupWarning] = useState(false);
+  const [hasPendingChanges, setHasPendingChanges] = useState(false);
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const notesRef = useRef<Record<string, string>>({});
   const pendingRef = useRef<Record<string, string>>({});
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -94,6 +103,7 @@ function ParticipantStudyContent() {
   const saveInProgressRef = useRef(false);
   const [selectedPosition, setSelectedPosition] = useState<number | null>(null);
   const [followingLeader, setFollowingLeader] = useState(true);
+  const [leaderMovedWhileBrowsing, setLeaderMovedWhileBrowsing] = useState(false);
   const lastSessionIdRef = useRef("");
   const [viewMode, setViewMode] = useState<"focused" | "continuous">("focused");
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -103,7 +113,8 @@ function ParticipantStudyContent() {
   const [readyBusy, setReadyBusy] = useState(false);
   const draftKey = (sid: string, uid: string) => `bible-study-pending-${sid}-${uid}`;
   function backupDrafts(sid: string, uid: string) {
-    try { localStorage.setItem(draftKey(sid, uid), JSON.stringify(pendingRef.current)); } catch {}
+    try { localStorage.setItem(draftKey(sid, uid), JSON.stringify(pendingRef.current)); }
+    catch { setBackupWarning(true); }
   }
   function recoverDrafts(sid: string, uid: string): Record<string,string> {
     try {
@@ -125,63 +136,104 @@ function ParticipantStudyContent() {
     } catch { return {}; }
   }
   function backupTableDrafts(sid: string, uid: string) {
-    try { localStorage.setItem(tableDraftKey(sid, uid), JSON.stringify(pendingTablesRef.current)); } catch {}
+    try { localStorage.setItem(tableDraftKey(sid, uid), JSON.stringify(pendingTablesRef.current)); }
+    catch { setBackupWarning(true); }
   }
   function setDisplayedNotes(value: Record<string, string>) {
     notesRef.current = value;
     setNotes(value);
   }
 
-  const flushNotes = useCallback(async () => {
-    if (saveInProgressRef.current) return;
+  // Keep edits in the retry queue until Supabase confirms they were stored.
+  // This is intentional: a thrown network error must never discard pending edits.
+  const flushNotes = useCallback(async (): Promise<boolean> => {
+    if (saveInProgressRef.current) return false;
     const currentUser = userRef.current;
     const currentSession = sessionRef.current;
-    if (!currentUser || !currentSession || !notesReadyRef.current) return;
+    if (!currentUser || !currentSession || !notesReadyRef.current) return false;
 
-    const entries = Object.entries(pendingRef.current);
-    const tableEntries = Object.entries(pendingTablesRef.current);
-    if (entries.length === 0 && tableEntries.length === 0) return;
-    const questionIds = [...new Set([...entries.map(([id]) => id), ...tableEntries.map(([id]) => id)])];
-    pendingRef.current = {};
-    pendingTablesRef.current = {};
-    backupDrafts(currentSession.session_id, currentUser.id);
-    backupTableDrafts(currentSession.session_id, currentUser.id);
+    const noteSnapshot = { ...pendingRef.current };
+    const tableSnapshot = { ...pendingTablesRef.current };
+    const questionIds = [...new Set([...Object.keys(noteSnapshot), ...Object.keys(tableSnapshot)])];
+    if (!questionIds.length) return true;
+
+    // Don't attempt a cloud write while the browser reports being offline.
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      setIsOnline(false);
+      setSaveStatus("");
+      return false;
+    }
+
     saveInProgressRef.current = true;
-    setSaveStatus(t("live.saving"));
-
-    const rows = questionIds.map((question_id) => ({
-      user_id: currentUser.id,
-      session_id: currentSession.session_id,
-      question_id,
-      note_text: notesRef.current[question_id] ?? "",
-      table_answers: tableAnswersRef.current[question_id] ?? {},
-      updated_at: new Date().toISOString(),
-    }));
-    const { error: saveError } = await supabase
-      .from("participant_notes")
-      .upsert(rows, { onConflict: "user_id,session_id,question_id" });
-
-    saveInProgressRef.current = false;
-    if (saveError) {
-      // Keep the latest local edits available for a retry.
-      for (const [questionId, text] of entries) {
-        if (!(questionId in pendingRef.current)) pendingRef.current[questionId] = text;
+    setSaveStatus("saving");
+    let succeeded = false;
+    try {
+      const rows = questionIds.map(question_id => ({
+        user_id: currentUser.id,
+        session_id: currentSession.session_id,
+        question_id,
+        note_text: notesRef.current[question_id] ?? "",
+        table_answers: tableAnswersRef.current[question_id] ?? {},
+        updated_at: new Date().toISOString(),
+      }));
+      const { error: saveError } = await supabase.from("participant_notes")
+        .upsert(rows, { onConflict: "user_id,session_id,question_id" });
+      if (saveError) throw saveError;
+      succeeded = true;
+      // Only remove values that have not been edited again during this request.
+      // A newer change remains queued even if the older network request succeeded.
+      if (userRef.current?.id === currentUser.id && sessionRef.current?.session_id === currentSession.session_id) {
+        for (const [id, value] of Object.entries(noteSnapshot)) {
+          if (pendingRef.current[id] === value) delete pendingRef.current[id];
+        }
+        for (const [id, value] of Object.entries(tableSnapshot)) {
+          if (JSON.stringify(pendingTablesRef.current[id]) === JSON.stringify(value)) delete pendingTablesRef.current[id];
+        }
+        setSaveStatus("saved");
       }
-      for (const [questionId, answers] of tableEntries) {
-        if (!(questionId in pendingTablesRef.current)) pendingTablesRef.current[questionId] = answers;
-      }
+    } catch {
+      // Includes an actual network failure (which rejects, rather than returning an error).
+      // The pending edits have never left the queue.
+      setSaveStatus("failed");
+    } finally {
+      saveInProgressRef.current = false;
+      // A sign-in/session switch may have occurred while the request was in flight.
+      // Never write another account's pending edits into this account's local backup.
+      if (userRef.current?.id === currentUser.id && sessionRef.current?.session_id === currentSession.session_id) {
       backupDrafts(currentSession.session_id, currentUser.id);
       backupTableDrafts(currentSession.session_id, currentUser.id);
-      setSaveStatus(t("live.cloudFailed"));
-    } else {
-      backupDrafts(currentSession.session_id, currentUser.id);
-      backupTableDrafts(currentSession.session_id, currentUser.id);
-      setSaveStatus(Object.keys(pendingRef.current).length || Object.keys(pendingTablesRef.current).length ? t("live.saving") : t("live.savedToAccount"));
+      const remaining = Object.keys(pendingRef.current).length + Object.keys(pendingTablesRef.current).length;
+      setHasPendingChanges(remaining > 0);
+      if (remaining > 0) {
+        if (retryTimer.current) clearTimeout(retryTimer.current);
+        retryTimer.current = setTimeout(() => { void flushNotes(); }, succeeded ? 800 : 15000);
+      }
+      }
     }
-    if (!saveError && (Object.keys(pendingRef.current).length || Object.keys(pendingTablesRef.current).length) && userRef.current?.id === currentUser.id && sessionRef.current?.session_id === currentSession.session_id) {
-      if (saveTimer.current) clearTimeout(saveTimer.current);
-      saveTimer.current = setTimeout(() => void flushNotes(), 800);
-    }
+    return succeeded;
+  }, []);
+
+  // Browser events indicate connectivity; a successful cloud write is the real
+  // confirmation that changes have reached Supabase.
+  useEffect(() => {
+    const updateOnline = () => setIsOnline(navigator.onLine);
+    updateOnline();
+    const reconnect = () => {
+      setIsOnline(true);
+      void flushNotes();
+    };
+    const disconnect = () => setIsOnline(false);
+    window.addEventListener("online", reconnect);
+    window.addEventListener("offline", disconnect);
+    return () => {
+      window.removeEventListener("online", reconnect);
+      window.removeEventListener("offline", disconnect);
+    };
+  }, [flushNotes]);
+
+  useEffect(() => () => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    if (retryTimer.current) clearTimeout(retryTimer.current);
   }, []);
 
   // Authentication can change while the page is open.
@@ -275,6 +327,18 @@ function ParticipantStudyContent() {
     return () => { active = false; };
   }, [session?.session_id, session?.status === "ended", code]);
 
+  // Record attendance only for a signed-in user who has a verified session token.
+  // This enables study questions even if the participant never wrote notes.
+  useEffect(() => {
+    if (!user || !participantIdentity || session?.status === "waiting") return;
+    if (participantIdentity.sessionId !== session?.session_id) return;
+    void supabase.rpc("record_my_study_attendance", {
+      p_session_id: participantIdentity.sessionId,
+      p_participant_id: participantIdentity.participantId,
+      p_token: participantIdentity.token,
+    });
+  }, [user?.id, participantIdentity, session?.session_id, session?.status]);
+
   // Heartbeats let the leader see who is currently online.
   useEffect(() => {
     if (!participantIdentity || session?.status === "ended") return;
@@ -336,7 +400,9 @@ function ParticipantStudyContent() {
     let other = 0;
     return availableBlocks.map(block => ({
       ...block,
-      shortcut: block.type === "question" ? `Q${++question}` : `B${++other}`,
+      shortcut: block.type === "question"
+        ? `Q${session?.questions.find(q => q.id === block.question_id)?.number ?? ++question}`
+        : `B${++other}`,
     }));
   })();
 
@@ -345,6 +411,7 @@ function ParticipantStudyContent() {
     if (lastSessionIdRef.current !== session.session_id) {
       lastSessionIdRef.current = session.session_id;
       setFollowingLeader(true);
+      setLeaderMovedWhileBrowsing(false);
       setSelectedPosition(null);
     }
   }, [session?.session_id]);
@@ -355,9 +422,16 @@ function ParticipantStudyContent() {
   useEffect(() => {
     const changed = previousLeaderRef.current !== currentBlock;
     previousLeaderRef.current = currentBlock;
+    if (changed && currentBlock > 0 && !followingLeader && leaderPosition !== null) {
+      setLeaderMovedWhileBrowsing(true);
+    }
     if (changed && followingLeader && leaderPosition !== null && viewMode === "continuous") {
-      requestAnimationFrame(() => document.getElementById(`block-${leaderPosition}`)
-        ?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      // Do not move the page when someone is entering an answer.
+      const focused = document.activeElement;
+      if (!(focused instanceof HTMLElement && focused.matches("textarea, input, [contenteditable='true']"))) {
+        requestAnimationFrame(() => document.getElementById(`block-${leaderPosition}`)
+          ?.scrollIntoView({ behavior: "smooth", block: "start" }));
+      }
     }
   }, [currentBlock, followingLeader, leaderPosition, viewMode]);
 
@@ -375,6 +449,7 @@ function ParticipantStudyContent() {
     if (leaderPosition === null) return;
     setSelectedPosition(leaderPosition);
     setFollowingLeader(true);
+    setLeaderMovedWhileBrowsing(false);
     if (viewMode === "continuous") {
       requestAnimationFrame(() => document.getElementById(`block-${leaderPosition}`)
         ?.scrollIntoView({ behavior: "smooth", block: "start" }));
@@ -441,6 +516,9 @@ function ParticipantStudyContent() {
     setNotesLoaded(false);
     setSaveStatus("");
     if (saveTimer.current) clearTimeout(saveTimer.current);
+    if (retryTimer.current) clearTimeout(retryTimer.current);
+    setHasPendingChanges(false);
+    setBackupWarning(false);
     pendingRef.current = {};
     pendingTablesRef.current = {};
     userRef.current = user;
@@ -473,7 +551,9 @@ function ParticipantStudyContent() {
         .eq("session_id", session!.session_id);
       if (!active) return;
       if (noteError) {
-        setSaveStatus("Could not load cloud notes: " + noteError.message);
+        // Never allow typing over an unverified cloud state. Old local drafts
+        // remain on the device and will be recovered when loading succeeds.
+        setSaveStatus("load-failed");
         return;
       }
       const loaded = Object.fromEntries(((data ?? []) as CloudNote[]).map((row) => [row.question_id, row.note_text]));
@@ -486,7 +566,8 @@ function ParticipantStudyContent() {
       setDisplayedNotes({ ...loaded, ...drafts });
       notesReadyRef.current = true;
       setNotesLoaded(true);
-      setSaveStatus((Object.keys(drafts).length || Object.keys(tableDrafts).length) ? t("live.recovered") : t("live.storedAccount"));
+      setHasPendingChanges(Boolean(Object.keys(drafts).length || Object.keys(tableDrafts).length));
+      setSaveStatus((Object.keys(drafts).length || Object.keys(tableDrafts).length) ? "recovered" : "saved");
       if (Object.keys(drafts).length || Object.keys(tableDrafts).length) {
         saveTimer.current = setTimeout(() => void flushNotes(), 1000);
       }
@@ -498,7 +579,8 @@ function ParticipantStudyContent() {
   // Attempt to save outstanding account notes when leaving the page.
   useEffect(() => {
     const handleVisibility = () => {
-      if (document.visibilityState === "hidden" && (Object.keys(pendingRef.current).length || Object.keys(pendingTablesRef.current).length)) void flushNotes();
+      if ((document.visibilityState === "hidden" || document.visibilityState === "visible") &&
+        (Object.keys(pendingRef.current).length || Object.keys(pendingTablesRef.current).length)) void flushNotes();
     };
     document.addEventListener("visibilitychange", handleVisibility);
     return () => document.removeEventListener("visibilitychange", handleVisibility);
@@ -510,12 +592,14 @@ function ParticipantStudyContent() {
     const updated = { ...notesRef.current, [questionId]: value };
     setDisplayedNotes(updated);
     if (!userRef.current) {
-      localStorage.setItem(`bible-study-notes-${currentSession.session_id}`, JSON.stringify(updated));
+      try { localStorage.setItem(`bible-study-notes-${currentSession.session_id}`, JSON.stringify(updated)); }
+      catch { setBackupWarning(true); }
       return;
     }
     pendingRef.current[questionId] = value;
+    setHasPendingChanges(true);
     backupDrafts(currentSession.session_id, userRef.current.id);
-    setSaveStatus(t("live.unsaved"));
+    setSaveStatus("pending");
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => void flushNotes(), 800);
   }
@@ -526,21 +610,43 @@ function ParticipantStudyContent() {
     const updated = { ...tableAnswersRef.current, [questionId]: { ...(tableAnswersRef.current[questionId] ?? {}), [String(rowIndex)]: value } };
     setDisplayedTables(updated);
     if (!userRef.current) {
-      localStorage.setItem(guestTableKey(currentSession.session_id), JSON.stringify(updated));
+      try { localStorage.setItem(guestTableKey(currentSession.session_id), JSON.stringify(updated)); }
+      catch { setBackupWarning(true); }
       return;
     }
     pendingTablesRef.current[questionId] = updated[questionId];
+    setHasPendingChanges(true);
     backupTableDrafts(currentSession.session_id, userRef.current.id);
-    setSaveStatus(t("live.unsaved"));
+    setSaveStatus("pending");
     if (saveTimer.current) clearTimeout(saveTimer.current);
     saveTimer.current = setTimeout(() => void flushNotes(), 800);
   }
 
-  useEffect(() => {
-    const retry = () => { if ((Object.keys(pendingRef.current).length || Object.keys(pendingTablesRef.current).length)) void flushNotes(); };
-    window.addEventListener("online", retry);
-    return () => window.removeEventListener("online", retry);
-  }, [flushNotes]);
+  async function downloadFormattedNotes(format: "pdf-mobile" | "pdf-a4" | "docx") {
+    if (!session || exportBusy) return;
+    setExportBusy(true); setExportError("");
+    // Only questions in blocks returned as presented are eligible for export.
+    const presentedQuestionIds = new Set(availableBlocks.filter(b => b.type === "question" && b.question_id).map(b => b.question_id));
+    const study: ExportStudy = {
+      title: session.study_title,
+      passage: session.passage,
+      sessionName: session.session_name,
+      sessionId: session.session_id,
+      notes: session.questions.filter(q => presentedQuestionIds.has(q.id)).map(q => ({
+        question_number: q.number, question_text: q.text, note_text: notes[q.id] || "",
+        table_config: q.table_config ?? null,
+        table_answers: tableAnswers[q.id] ?? null,
+        supplements: q.supplements ?? [],
+      })),
+    };
+    try {
+      if (format === "docx") await downloadStudyDocx(study, language);
+      else await downloadStudyPdf(study, language, format === "pdf-mobile" ? "mobile" : "a4");
+      setExportFormatOpen(false);
+    } catch (e) {
+      setExportError(e instanceof Error ? e.message : (language === "ro" ? "Descărcarea a eșuat." : "Download failed."));
+    } finally { setExportBusy(false); }
+  }
 
   function exportNotes() {
     if (!session) return;
@@ -550,7 +656,7 @@ function ParticipantStudyContent() {
       session.session_name || "Bible Study Session",
       `${t("live.participant")}: ${participantName}`,
       "",
-      ...session.questions.flatMap((question) => [
+      ...session.questions.filter(q => availableBlocks.some(b => b.type === "question" && b.question_id === q.id)).flatMap((question) => [
         `${t("live.question")} ${question.number}: ${question.text}`,
         ...(question.supplements ?? []).map(item => `${item.item_type === "reference" ? t("live.reference") : item.item_type === "hint" ? t("live.hint") : t("live.explanation")}: ${item.content}`),
         ...(question.table_config ? [
@@ -607,9 +713,40 @@ function ParticipantStudyContent() {
             ) : (
               <p>{t("live.guestMessage")} <Link href="/participant-login" className="font-medium text-indigo-700 underline">{t("live.signIn")}</Link> {t("live.cloudNotes")}</p>
             )}
-            {user && <button type="button" onClick={async () => { await flushNotes(); await supabase.auth.signOut(); }} className="mt-2 font-medium text-indigo-700 underline">{t("live.signOut")}</button>}
-            {saveStatus && <p role="status" className="mt-2 text-slate-600">{saveStatus}</p>}
-            {user && <button type="button" onClick={() => void flushNotes()} className="mt-3 min-h-11 rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700">{t("live.retry")}</button>}
+            {user && <button type="button" onClick={async () => {
+              if (saveInProgressRef.current) {
+                window.alert(language === "ro" ? "Salvarea este în curs. Încearcă din nou după finalizare." : "Saving is in progress. Try again when it finishes.");
+                return;
+              }
+              if (Object.keys(pendingRef.current).length || Object.keys(pendingTablesRef.current).length) {
+                const saved = await flushNotes();
+                if (!saved) {
+                  window.alert(language === "ro" ? "Notițele nu au fost sincronizate. Reconectează-te și încearcă din nou înainte de deconectare." : "Notes have not synced. Reconnect and retry before signing out.");
+                  return;
+                }
+              }
+              await supabase.auth.signOut();
+            }} className="mt-2 font-medium text-indigo-700 underline">{t("live.signOut")}</button>}
+            <div role="status" aria-live="polite" className="mt-2 text-sm">
+              {!isOnline ? (
+                <p className="font-medium text-amber-800">{language === "ro" ? "● Offline — modificările rămân pe dispozitiv până la reconectare." : "● Offline — changes remain on this device until reconnection."}</p>
+              ) : user && saveStatus === "saving" ? (
+                <p className="text-indigo-700">{language === "ro" ? "● Se salvează…" : "● Saving…"}</p>
+              ) : user && (saveStatus === "failed" || saveStatus === "load-failed") ? (
+                <p className="font-medium text-red-700">{language === "ro" ? "● Sincronizarea a eșuat. Modificările locale sunt păstrate; încearcă din nou." : "● Sync failed. Local edits are preserved; please retry."}</p>
+              ) : user && hasPendingChanges ? (
+                <p className="text-amber-800">{language === "ro" ? "● Modificări salvate local, în așteptarea sincronizării" : "● Saved locally, waiting to sync"}</p>
+              ) : user && notesLoaded ? (
+                <p className="text-emerald-700">{language === "ro" ? "✓ Sincronizat cu contul" : "✓ Synced to your account"}</p>
+              ) : !user && notesLoaded ? (
+                <p className="text-slate-600">{language === "ro" ? "✓ Salvat pe acest dispozitiv" : "✓ Saved on this device"}</p>
+              ) : null}
+              {backupWarning && <p role="alert" className="mt-2 font-medium text-red-700">{language === "ro" ? "Browserul nu a permis salvarea locală. Nu închide pagina; verifică spațiul și setările browserului." : "Browser storage failed. Keep this page open; check storage space and browser settings."}</p>}
+            </div>
+            {user && <button type="button" onClick={() => {
+              if (saveStatus === "load-failed") window.location.reload();
+              else void flushNotes();
+            }} className="mt-3 min-h-11 rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700">{t("live.retry")}</button>}
           </div>
         </div>
         {presenceError && session.status !== "ended" && (
@@ -647,9 +784,17 @@ function ParticipantStudyContent() {
               const question = block.type === "question"
                 ? session.questions.find(q => q.id === block.question_id) : undefined;
               const shortcut = blockShortcuts.find(item => item.id === block.id)?.shortcut;
-              return <article id={`block-${block.position}`} key={block.id} className="scroll-mt-36 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
+              return <article id={`block-${block.position}`} key={block.id}
+                onFocusCapture={(event) => {
+                  if (followingLeader && event.target instanceof HTMLElement &&
+                    event.target.matches("textarea, input, [contenteditable='true']")) {
+                    setSelectedPosition(block.position);
+                    setFollowingLeader(false);
+                  }
+                }}
+                className="scroll-mt-36 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
                 <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-indigo-700">{shortcut} · {block.type}</p>
-                {block.type !== "question" ? (
+                {block.type === "poll" ? <ParticipantPoll joinCode={code} blockId={block.id} question={block.content?.title ?? ""} options={block.content?.pollOptions ?? []} identity={participantIdentity} isLive={session.status === "live"} /> : block.type !== "question" ? (
                   <PresentationPreview content={block.content ?? {}} type={block.type} compact />
                 ) : question ? (<>
                 <p className="text-sm font-semibold text-indigo-700">{t("live.question")} {question.number}</p>
@@ -745,7 +890,20 @@ function ParticipantStudyContent() {
             </p>
           </section>
         )}
-            <button type="button" onClick={exportNotes} className="w-full min-h-12 rounded-lg bg-indigo-600 px-5 py-3 font-medium text-white hover:bg-indigo-700">{t("live.export")}</button>
+            <div className="space-y-2">
+              <button type="button" onClick={() => setExportFormatOpen(v => !v)} aria-expanded={exportFormatOpen} className="w-full min-h-12 rounded-lg bg-indigo-600 px-5 py-3 font-medium text-white hover:bg-indigo-700">{language === "ro" ? "Descarcă notițele" : "Download notes"}</button>
+              {exportFormatOpen && <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3">
+                <p className="mb-2 text-sm font-medium">{language === "ro" ? "Alege formatul" : "Choose a format"}</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button type="button" disabled={exportBusy} onClick={() => void downloadFormattedNotes("pdf-mobile")} className="rounded border bg-white px-3 py-3 text-sm disabled:opacity-40">PDF · {language === "ro" ? "telefon" : "phone"}</button>
+                  <button type="button" disabled={exportBusy} onClick={() => void downloadFormattedNotes("pdf-a4")} className="rounded border bg-white px-3 py-3 text-sm disabled:opacity-40">PDF · A4</button>
+                  <button type="button" disabled={exportBusy} onClick={() => void downloadFormattedNotes("docx")} className="rounded border bg-white px-3 py-3 text-sm disabled:opacity-40">Word (.docx)</button>
+                  <button type="button" disabled={exportBusy} onClick={exportNotes} className="rounded border bg-white px-3 py-3 text-sm disabled:opacity-40">Text (.txt)</button>
+                </div>
+                {exportBusy && <p className="mt-2 text-sm">{language === "ro" ? "Se pregătește fișierul…" : "Preparing file…"}</p>}
+                {exportError && <p role="alert" className="mt-2 text-sm text-red-700">{exportError}</p>}
+              </div>}
+            </div>
           </div>
         )}
         {error && <p role="alert" className="mt-6 text-sm text-red-600">{error}</p>}
@@ -763,9 +921,12 @@ function ParticipantStudyContent() {
                 </button>
               ))}
             </div>
+            {leaderMovedWhileBrowsing && !followingLeader && <p role="status" className="mb-2 rounded-lg bg-amber-50 px-3 py-2 text-center text-sm font-medium text-amber-900">
+              {language === "ro" ? "Leaderul a avansat la un alt element. Poți continua să scrii sau poți reveni la prezentare." : "The leader has moved on. You can keep writing or return to the presentation."}
+            </p>}
             <button type="button" onClick={followLeader} disabled={leaderPosition === null}
               className={`min-h-11 w-full rounded-lg px-4 py-2 font-semibold disabled:opacity-50 ${followingLeader ? "border border-emerald-300 bg-emerald-50 text-emerald-800" : "bg-indigo-600 text-white"}`}>
-              {followingLeader ? "✓ Following Leader" : "↪ Follow Leader"}
+              {followingLeader ? (language === "ro" ? "✓ Urmărești leaderul" : "✓ Following Leader") : (language === "ro" ? "↪ Urmează leaderul" : "↪ Follow Leader")}
             </button>
           </div>
         </nav>

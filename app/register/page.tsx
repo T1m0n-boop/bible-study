@@ -5,11 +5,14 @@ import { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { supabase } from "../../lib/supabase";
+import { useLanguage } from "../../components/LanguageProvider";
 
 export default function RegisterPage() {
   const router = useRouter();
+  const { language } = useLanguage();
 
   const [email, setEmail] = useState("");
+  const [leaderEmail, setLeaderEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -52,6 +55,7 @@ export default function RegisterPage() {
           email: cleanEmail,
           password,
           options: {
+            data: { preferred_leader_email: leaderEmail.trim() || null },
             emailRedirectTo:
               `${window.location.origin}/participant/dashboard`,
           },
@@ -127,6 +131,13 @@ export default function RegisterPage() {
               />
             </div>
 
+            <div>
+              <label htmlFor="leader-email" className="block text-sm font-semibold text-slate-800">{language === "ro" ? "E-mailul leaderului (opțional)" : "Leader email (optional)"}</label>
+              <p className="mt-1 text-sm text-slate-500">{language === "ro" ? "Poți alege sau schimba leaderul și mai târziu, din panoul personal. Nu oferă acces la studii private." : "You can also choose or change your leader later in My Dashboard. This doesn't grant access to private studies."}</p>
+              <input id="leader-email" type="email" autoComplete="off" value={leaderEmail}
+                onChange={event => setLeaderEmail(event.target.value)} placeholder="leader@example.com"
+                className="mt-2 min-h-12 w-full rounded-xl border border-slate-300 bg-white px-4 py-3" />
+            </div>
             <div>
               <label
                 htmlFor="password"

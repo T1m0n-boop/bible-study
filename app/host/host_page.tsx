@@ -1,10 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import Link from "next/link";
+import PollEditor from "../../components/PollEditor";
 import StudyPreview from "../../components/StudyPreview";
+import { useLanguage } from "../../components/LanguageProvider";
 import { useEditorTranslation } from "../../components/EditorTranslation";
 import { supabase } from "../../lib/supabase";
+import { upgradeLegacyDraft } from "../../lib/studyFormat";
 import QuestionTableBuilder, { type QuestionTableConfig, validateQuestionTable, normalizeQuestionTable } from "../../components/QuestionTableBuilder";
 import { PresentationStyleEditor, type PresentationContent } from "../../components/PresentationBlocks";
 import QuestionSupplementBuilder, { type SupplementItem, validateSupplementItems } from "../../components/QuestionSupplementBuilder";
@@ -16,7 +19,7 @@ type StudyQuestion = {
   table_config: QuestionTableConfig | null;
   supplements: SupplementItem[];
 };
-type ContentBlock = { id: string; type: "question" | "slide" | "text" | "image"; title: string; body: string; imageUrl: string; } & PresentationContent;
+type ContentBlock = { id: string; type: "question" | "slide" | "text" | "image" | "poll"; title: string; body: string; imageUrl: string; } & PresentationContent;
 type StudyDraft = {
   title: string;
   passage: string;
@@ -26,12 +29,14 @@ type StudyDraft = {
   blocks: ContentBlock[];
 };
 const STORAGE_KEY = "bible-study-host-draft";
+const RECOVERY_PREFIX = "bible-study-host-recovery-v1:";
+type RecoverySnapshot = { savedAt: string; draft: StudyDraft };
 
 function emptyQuestion(): StudyQuestion {
   return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [] };
 }
 function newBlock(type: ContentBlock["type"], id = crypto.randomUUID()): ContentBlock {
-  return { id, type, title: "", body: "", imageUrl: "" };
+  return { id, type, title: "", body: "", imageUrl: "", pollOptions: type === "poll" ? ["", ""] : undefined };
 }
 function emptyDraft(): StudyDraft {
   // Start with no content. Leaders choose whether to begin with a question,
@@ -39,6 +44,46 @@ function emptyDraft(): StudyDraft {
   return { title: "", passage: "", description: "", leader_notes: "", questions: [], blocks: [] };
 }
 
+
+type StarterTemplate = "blank" | "discussion" | "passage" | "poll";
+
+// Starter templates are plain editor drafts. Nothing is written to Supabase until
+// the leader explicitly saves the completed study.
+function draftFromTemplate(template: StarterTemplate, language: "en" | "ro"): StudyDraft {
+  const draft = emptyDraft();
+  if (template === "blank") return draft;
+
+  const ro = language === "ro";
+  const addSlide = (title: string) => {
+    draft.blocks.push({ ...newBlock("slide"), title });
+  };
+  const addQuestion = (text: string) => {
+    const question = { ...emptyQuestion(), text };
+    draft.questions.push(question);
+    draft.blocks.push(newBlock("question", question.id));
+  };
+
+  if (template === "discussion") {
+    addSlide(ro ? "Introducere" : "Introduction");
+    addQuestion(ro ? "Ce vi se pare important la acest subiect?" : "What stands out to you about this topic?");
+    addQuestion(ro ? "Ce ne învață Scriptura despre acest subiect?" : "What does Scripture teach us about this topic?");
+    addQuestion(ro ? "Cum putem aplica ceea ce am discutat?" : "How can we apply what we discussed?");
+    addSlide(ro ? "Concluzie și rugăciune" : "Conclusion and prayer");
+  } else if (template === "passage") {
+    addSlide(ro ? "Citirea pasajului" : "Reading the passage");
+    addQuestion(ro ? "Ce observați în acest pasaj?" : "What do you observe in this passage?");
+    addQuestion(ro ? "Care este mesajul central al pasajului?" : "What is the central message of the passage?");
+    addQuestion(ro ? "Ce ne arată acest pasaj despre Dumnezeu și despre noi?" : "What does this passage reveal about God and about us?");
+    addQuestion(ro ? "Cum putem pune în practică acest mesaj?" : "How can we put this message into practice?");
+    addSlide(ro ? "Recapitulare" : "Recap");
+  } else if (template === "poll") {
+    addSlide(ro ? "Introducere" : "Introduction");
+    draft.blocks.push(newBlock("poll"));
+    addQuestion(ro ? "De ce ați ales acel răspuns?" : "Why did you choose that answer?");
+    addSlide(ro ? "Concluzie" : "Conclusion");
+  }
+  return draft;
+}
 
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -52,6 +97,7 @@ function StudyImageUploader({
   onUploadStateChange: (uploading: boolean) => void;
 }) {
   const tr = useEditorTranslation();
+  const imageInputId = useId();
   const [uploading, setUploading] = useState(false);
   const [uploadError, setUploadError] = useState("");
 
@@ -91,8 +137,13 @@ function StudyImageUploader({
   }
 
   return <div className="space-y-3">
-    <label className="block font-medium">{tr("Upload image from computer")}
-      <input
+    <div>
+      <p className="mb-2 block font-medium">{tr("Upload image from computer")}</p>
+      <label htmlFor={imageInputId} aria-disabled={disabled || uploading}
+        className={`inline-flex cursor-pointer items-center rounded-lg border border-indigo-600 bg-white px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 focus-within:ring-2 focus-within:ring-indigo-400 ${(disabled || uploading) ? "pointer-events-none opacity-50" : ""}`}>
+        {tr("Choose file")}
+      </label>
+      <input id={imageInputId}
         type="file" accept="image/jpeg,image/png,image/webp,image/gif"
         disabled={disabled || uploading}
         onChange={event => {
@@ -100,9 +151,9 @@ function StudyImageUploader({
           event.currentTarget.value = "";
           if (file) void uploadImage(file);
         }}
-        className="mt-2 block w-full rounded-lg border border-slate-300 bg-white p-3 text-sm disabled:opacity-50"
+        className="sr-only"
       />
-    </label>
+    </div>
     <p className="text-xs text-slate-500">{tr("JPG, PNG, WebP or GIF · maximum 10 MB. Uploaded images have public URLs.")}</p>
     {uploading && <p role="status" className="text-sm font-medium text-indigo-700">{tr("Uploading image...")}</p>}
     {uploadError && <p role="alert" className="text-sm text-red-700">{uploadError}</p>}
@@ -124,8 +175,13 @@ function StudyImageUploader({
 // Read-only preview uses the live editor state; no save or database request is needed.
 export default function HostPage() {
   const tr = useEditorTranslation();
+  const { language } = useLanguage();
   const [draft, setDraft] = useState<StudyDraft | null>(null);
   const [savedDraftAvailable, setSavedDraftAvailable] = useState(false);
+  const [recoveryKey, setRecoveryKey] = useState<string | null>(null);
+  const [recoveryAvailable, setRecoveryAvailable] = useState(false);
+  const [recoveryStatus, setRecoveryStatus] = useState<"idle" | "saved" | "error">("idle");
+  const [recoverySavedAt, setRecoverySavedAt] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
@@ -144,7 +200,40 @@ export default function HostPage() {
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [dirty]);
 
-  function markChanged() { setDirty(true); setMessage(""); }
+  // Keep the recovery copy separate from the leader's explicit Save Draft action.
+  // Use the signed-in account ID in the key so another account on the same
+  // browser cannot accidentally see or restore this recovery draft.
+  useEffect(() => {
+    let cancelled = false;
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (cancelled || error || !data.session?.user) return;
+      const key = `${RECOVERY_PREFIX}${data.session.user.id}`;
+      setRecoveryKey(key);
+      try { setRecoveryAvailable(Boolean(localStorage.getItem(key))); }
+      catch { setRecoveryAvailable(false); }
+    });
+    return () => { cancelled = true; };
+  }, []);
+
+  // Best-effort browser backup after each edit. Do not mark the study as
+  // saved in Supabase; only a successful cloud save clears the recovery copy.
+  useEffect(() => {
+    if (!dirty || !draft || !recoveryKey || recoveryAvailable || saving) return;
+    setRecoveryStatus("idle");
+    const timer = window.setTimeout(() => {
+      try {
+        const savedAt = new Date().toISOString();
+        localStorage.setItem(recoveryKey, JSON.stringify({ savedAt, draft } satisfies RecoverySnapshot));
+        setRecoveryStatus("saved");
+        setRecoverySavedAt(savedAt);
+      } catch {
+        setRecoveryStatus("error");
+      }
+    }, 850);
+    return () => window.clearTimeout(timer);
+  }, [dirty, draft, recoveryKey, recoveryAvailable, saving]);
+
+  function markChanged() { setDirty(true); setRecoveryStatus("idle"); setMessage(""); }
   function toggleCollapsed(id: string) {
     setCollapsedIds(old => old.includes(id) ? old.filter(item => item !== id) : [...old, id]);
   }
@@ -198,6 +287,53 @@ export default function HostPage() {
     catch { setSavedDraftAvailable(false); }
   }, []);
 
+  function resumeRecoveredDraft() {
+    if (saving || !recoveryKey) return;
+    if (dirty && !window.confirm(language === "ro"
+      ? "Înlocuiești modificările nesalvate cu versiunea recuperată?"
+      : "Replace current unsaved changes with the recovery copy?")) return;
+    try {
+      const raw = localStorage.getItem(recoveryKey);
+      if (!raw) { setRecoveryAvailable(false); return; }
+      const snapshot = JSON.parse(raw) as Partial<RecoverySnapshot>;
+      const restored = snapshot.draft;
+      if (!restored || !Array.isArray(restored.blocks) || !Array.isArray(restored.questions) ||
+          typeof restored.title !== "string") throw new Error("Invalid recovery copy");
+      const questions = restored.questions.map(q => ({
+        ...q, id: q.id || crypto.randomUUID(), leader_notes: q.leader_notes ?? "",
+        table_config: q.table_config ?? null,
+        supplements: Array.isArray(q.supplements) ? q.supplements : [],
+      }));
+      setRecoveryAvailable(false);
+      setDraft(upgradeLegacyDraft({ title: restored.title, passage: restored.passage ?? "",
+        description: restored.description ?? "", leader_notes: restored.leader_notes ?? "",
+        questions, blocks: restored.blocks }));
+      setCollapsedIds([]);
+      setDirty(true);
+      setRecoverySavedAt(snapshot.savedAt ?? null);
+      setMessage(language === "ro"
+        ? "Studiul a fost recuperat din acest browser. Salvează-l în Supabase când este gata."
+        : "Study recovered from this browser. Save it to Supabase when ready.");
+    } catch {
+      setMessage(language === "ro"
+        ? "Copia de recuperare nu poate fi deschisă. Studiul curent a rămas neschimbat."
+        : "The recovery copy could not be opened. Your current study is unchanged.");
+    }
+  }
+
+  function discardRecoveredDraft() {
+    if (!recoveryKey) return;
+    if (!window.confirm(language === "ro"
+      ? "Ștergi copia de recuperare din acest browser? Studiul curent nu va fi afectat."
+      : "Discard the browser recovery copy? The current study will not be changed.")) return;
+    try {
+      localStorage.removeItem(recoveryKey);
+      setRecoveryAvailable(false);
+      setRecoveryStatus("idle");
+      setRecoverySavedAt(null);
+    } catch { setRecoveryStatus("error"); }
+  }
+
   function resumeSavedDraft() {
     if (saving) return;
     if (dirty && !window.confirm("Replace the current unsaved study with your saved draft?")) return;
@@ -215,18 +351,35 @@ export default function HostPage() {
           ? q.supplements.map(s => ({ ...s, localId: s.localId || crypto.randomUUID() }))
           : [],
       }));
-      setDraft({
+      setDraft(upgradeLegacyDraft({
         title: parsed.title ?? "", passage: parsed.passage ?? "",
         description: parsed.description ?? "", leader_notes: parsed.leader_notes ?? "",
         questions,
         blocks: Array.isArray(parsed.blocks) ? parsed.blocks : questions.map(q => newBlock("question", q.id)),
-      });
+      }));
       setCollapsedIds([]);
       setDirty(false);
       setMessage("Saved draft restored. You can continue editing it.");
     } catch {
       setMessage("The saved draft could not be opened. Your current study was left unchanged.");
     }
+  }
+
+  function useStarterTemplate(template: StarterTemplate) {
+    if (saving || uploadingCount > 0) return;
+    const hasContent = Boolean(draft && (
+      draft.title.trim() || draft.passage.trim() || draft.description.trim() ||
+      draft.leader_notes.trim() || draft.blocks.length || draft.questions.length
+    ));
+    if (hasContent && !window.confirm(language === "ro"
+      ? "Înlocuiești studiul curent cu acest model? Modificările nesalvate vor fi pierdute."
+      : "Replace the current study with this template? Unsaved edits will be lost.")) return;
+    setDraft(draftFromTemplate(template, language === "ro" ? "ro" : "en"));
+    setCollapsedIds([]);
+    setDirty(template !== "blank");
+    setMessage(template === "blank" ? "" : (language === "ro"
+      ? "Model încărcat. Poți modifica toate întrebările și blocurile înainte de salvare."
+      : "Template loaded. You can edit every question and block before saving."));
   }
 
   function updateField(field: "title" | "passage" | "description" | "leader_notes", value: string) {
@@ -275,6 +428,7 @@ export default function HostPage() {
     if (value.questions.some(q => !q.text.trim())) return tr("Please fill in all discussion questions.");
     for (const block of value.blocks) {
       if (block.type === "slide" && !block.title.trim() && !block.body.trim()) return tr("Each slide needs a title or text.");
+      if (block.type === "poll" && (!block.title.trim() || !Array.isArray(block.pollOptions) || block.pollOptions.length < 2 || block.pollOptions.length > 8 || block.pollOptions.some(o => !o.trim()) || new Set(block.pollOptions.map(o => o.trim().toLowerCase())).size !== block.pollOptions.length)) return language === "ro" ? "Completează întrebarea și 2–8 variante distincte pentru sondaj." : "Complete the poll question and provide 2–8 distinct answers.";
       if (block.type === "text" && !block.body.trim()) return tr("Each text section needs content.");
       if (block.type === "image") {
         try { const url = new URL(block.imageUrl); if (url.protocol !== "https:") return tr("Images need a public HTTPS URL."); }
@@ -294,6 +448,12 @@ export default function HostPage() {
     const validationError = validateDraft(draft);
     if (validationError) { setMessage(validationError); return; }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(draft));
+    // The explicit draft is now the latest local copy; avoid two restore prompts.
+    if (recoveryKey) {
+      try { localStorage.removeItem(recoveryKey); } catch { /* The manual draft is still saved. */ }
+    }
+    setRecoveryAvailable(false);
+    setRecoveryStatus("idle");
     setSavedDraftAvailable(true);
     setDirty(false);
     setMessage(tr("Draft saved successfully in this browser!"));
@@ -354,7 +514,7 @@ export default function HostPage() {
             body: block.body.trim(),
             imageUrl: block.imageUrl.trim(),
             background: block.background, textColor: block.textColor, textAlign: block.textAlign,
-            fontSize: block.fontSize, bold: block.bold, leaderNotes: block.leaderNotes?.trim() || "",
+            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
           },
         };
       });
@@ -362,6 +522,11 @@ export default function HostPage() {
       if (blockError) throw new Error("Study created, but content blocks could not be saved: " + blockError.message + ". Check the created study before retrying.");
       // The completed study is in Supabase; do not leave it as a reusable new-study draft.
       localStorage.removeItem(STORAGE_KEY);
+      if (recoveryKey) {
+        try { localStorage.removeItem(recoveryKey); } catch { /* A stale local copy is harmless. */ }
+      }
+      setRecoveryAvailable(false);
+      setRecoveryStatus("idle");
       setSavedDraftAvailable(false);
       setDirty(false);
       setMessage(tr("Study and ordered content saved successfully to Supabase!"));
@@ -371,16 +536,55 @@ export default function HostPage() {
 
   if (!draft) return <main className="p-8 text-center">{tr("Loading study editor...")}</main>;
   return <><main className="min-h-screen bg-slate-50 text-slate-900">
-    <header className="border-b border-slate-200 bg-white"><div className="mx-auto flex max-w-4xl items-center justify-between px-6 py-5">
-      <Link href="/" className="text-xl font-bold text-indigo-700">{tr("Bible Study")}</Link><span className="text-sm text-slate-500">{tr("Study Creator")}</span>
-    </div></header>
-    <div className="mx-auto max-w-3xl px-6 py-10">
+    <div className="mx-auto max-w-3xl px-4 pb-36 pt-8 sm:px-6 sm:py-10">
       <h1 className="mb-2 text-3xl font-bold">{tr("Create a Bible Study")}</h1>
       {savedDraftAvailable && <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3">
         <p className="text-sm text-indigo-900">{tr("Starting a new blank study. An earlier draft is available if you want to continue it.")}</p>
         <button type="button" disabled={saving} onClick={resumeSavedDraft} className="rounded-lg border border-indigo-600 bg-white px-4 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50">{tr("Resume Saved Draft")}</button>
       </div>}
+      {recoveryAvailable && <div className="mb-5 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3">
+        <p className="font-semibold text-amber-950">{language === "ro" ? "Copie de recuperare disponibilă" : "Recovery copy available"}</p>
+        <p className="mt-1 text-sm text-amber-900">{language === "ro"
+          ? "Am găsit modificări salvate automat în acest browser. Nu au fost încă salvate în Supabase."
+          : "We found edits automatically backed up in this browser. They have not been saved to Supabase."}
+          {recoverySavedAt && <span className="ml-1">({new Date(recoverySavedAt).toLocaleString("en-GB")})</span>}
+        </p>
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" disabled={saving} onClick={resumeRecoveredDraft} className="rounded-lg bg-amber-900 px-4 py-2 text-sm font-semibold text-white disabled:opacity-50">{language === "ro" ? "Recuperează studiul" : "Recover study"}</button>
+          <button type="button" disabled={saving} onClick={discardRecoveredDraft} className="rounded-lg border border-amber-500 px-4 py-2 text-sm font-medium text-amber-900 disabled:opacity-50">{language === "ro" ? "Șterge copia" : "Discard copy"}</button>
+        </div>
+      </div>}
+      {dirty && <p role="status" className={`mb-4 text-xs ${recoveryStatus === "error" ? "text-red-700" : "text-slate-600"}`}>
+        {recoveryStatus === "saved"
+          ? (language === "ro" ? "Copie locală actualizată · Studiul nu este încă salvat în Supabase." : "Local recovery copy updated · Study not yet saved to Supabase.")
+          : recoveryStatus === "error"
+            ? (language === "ro" ? "Nu am putut salva copia locală. Folosește Salvează ciorna sau salvează în Supabase." : "Could not save local recovery copy. Use Save Draft or save to Supabase.")
+            : (language === "ro" ? "Modificări nesalvate în Supabase" : "Changes not saved to Supabase")}
+      </p>}
       <p className="mb-8 text-slate-600">{tr("Combine questions, slides, images, and text in any order.")}</p>
+      <section aria-label={language === "ro" ? "Modele de studiu" : "Study templates"}
+        className="mb-6 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
+        <div className="mb-3">
+          <h2 className="font-semibold text-slate-900">{language === "ro" ? "Începe cu un model (opțional)" : "Start with a template (optional)"}</h2>
+          <p className="mt-1 text-sm text-slate-600">{language === "ro"
+            ? "Alege o structură gata pregătită sau continuă cu studiul gol. Fiecare bloc poate fi modificat."
+            : "Choose a starter structure or keep your study blank. Every block can be edited."}</p>
+        </div>
+        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+          {([
+            ["blank", language === "ro" ? "Studiu gol" : "Blank study", language === "ro" ? "Începe de la zero" : "Start from scratch"],
+            ["discussion", language === "ro" ? "Studiu de discuție" : "Discussion study", language === "ro" ? "Introducere, 3 întrebări, concluzie" : "Introduction, 3 questions, conclusion"],
+            ["passage", language === "ro" ? "Studiu pe pasaj" : "Bible passage study", language === "ro" ? "Observare, interpretare, aplicare" : "Observation, interpretation, application"],
+            ["poll", language === "ro" ? "Discuție cu sondaj" : "Poll and discussion", language === "ro" ? "Sondaj, întrebare și concluzie" : "Poll, question, conclusion"],
+          ] as [StarterTemplate, string, string][]).map(([key, title, description]) => (
+            <button type="button" key={key} disabled={saving || uploadingCount > 0} onClick={() => useStarterTemplate(key)}
+              className="rounded-xl border border-slate-200 px-4 py-3 text-left hover:border-indigo-400 hover:bg-indigo-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600 disabled:opacity-50">
+              <span className="block text-sm font-semibold text-slate-900">{title}</span>
+              <span className="mt-1 block text-xs text-slate-600">{description}</span>
+            </button>
+          ))}
+        </div>
+      </section>
       <details className="group rounded-2xl border border-slate-200 bg-white shadow-sm">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-6 py-5 marker:hidden [&::-webkit-details-marker]:hidden">
           <span className="min-w-0">
@@ -406,6 +610,17 @@ export default function HostPage() {
         <h2 className="text-2xl font-semibold">{tr("Study Content")}</h2>
         <p className="text-sm text-amber-800 rounded-lg border border-amber-200 bg-amber-50 p-3">{tr("Drag the ⠿ handle to reorder blocks, or use ↑ ↓. Duplicate and collapse blocks to organize longer studies.")}</p>
         {dirty && <p role="status" className="text-sm font-medium text-amber-800">{tr("Unsaved changes — save a draft or save to Supabase before leaving.")}</p>}
+        {draft.blocks.length > 0 && <details className="rounded-xl border border-indigo-100 bg-indigo-50 p-3">
+          <summary className="cursor-pointer text-sm font-semibold text-indigo-900">{language === "ro" ? "Cuprins · Salt la bloc" : "Outline · Jump to block"} ({draft.blocks.length})</summary>
+          <nav aria-label={language === "ro" ? "Cuprinsul studiului" : "Study outline"} className="mt-3 flex max-h-44 flex-wrap gap-2 overflow-y-auto">
+            {draft.blocks.map((item, index) => {
+              const question = item.type === "question" ? draft.questions.find(q => q.id === item.id) : null;
+              const title = question?.text || item.title || (item.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : item.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : item.type);
+              return <button key={item.id} type="button" onClick={() => document.getElementById(`editor-block-${item.id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })} title={title}
+                className="max-w-full truncate rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-indigo-800 hover:bg-indigo-100">{index + 1}. {title.slice(0, 40)}</button>;
+            })}
+          </nav>
+        </details>}
         {draft.blocks.length === 0 && <div className="rounded-xl border border-dashed border-slate-300 bg-white px-5 py-8 text-center">
           <p className="font-medium text-slate-800">{tr("No content blocks yet")}</p>
           <p className="mt-1 text-sm text-slate-500">{tr("Start your study with whichever type you prefer using the buttons below.")}</p>
@@ -413,13 +628,13 @@ export default function HostPage() {
         {draft.blocks.map((block, index) => {
           const q = block.type === "question" ? draft.questions.find(item => item.id === block.id) : undefined;
           const questionNumber = draft.blocks.slice(0, index + 1).filter(item => item.type === "question").length;
-          return <div key={block.id}
+          return <div key={block.id} id={`editor-block-${block.id}`}
             onDragOver={event => { if (dragSourceId.current && !saving) { event.preventDefault(); setDragOverId(block.id); } }}
             onDrop={event => { event.preventDefault(); if (dragSourceId.current) reorderBlocks(dragSourceId.current, block.id); dragSourceId.current = null; setDragOverId(null); }}
             onDragLeave={() => setDragOverId(current => current === block.id ? null : current)}
-            className={`rounded-2xl border bg-white p-5 shadow-sm space-y-3 ${dragOverId === block.id ? "border-indigo-500 ring-2 ring-indigo-200" : "border-slate-200"}`}>
+            className={`scroll-mt-24 rounded-2xl border bg-white p-5 shadow-sm space-y-3 ${dragOverId === block.id ? "border-indigo-500 ring-2 ring-indigo-200" : "border-slate-200"}`}>
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <strong className="capitalize">{index + 1}. {block.type === "question" ? `${tr("Question")} ${questionNumber}` : tr(block.type)}</strong>
+              <strong className="capitalize">{index + 1}. {block.type === "question" ? `${tr("Question")} ${questionNumber}` : block.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : tr(block.type)}</strong>
               <div className="flex flex-wrap gap-2 text-sm">
                 <span draggable={!saving}
                   onDragStart={event => { dragSourceId.current = block.id; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", block.id); }}
@@ -435,15 +650,16 @@ export default function HostPage() {
             </div>
             {!collapsedIds.includes(block.id) && <div className="space-y-3">
             {q && <>
-              <textarea disabled={saving} value={q.text} onChange={e => updateQuestion(q.id, { text: e.target.value })} placeholder={tr("Enter your discussion question...")} rows={3} className="w-full rounded-lg border border-slate-300 px-4 py-3" />
+              <textarea disabled={saving} value={q.text} onChange={e => updateQuestion(q.id, { text: e.target.value })} placeholder={tr("Enter your discussion question...")} rows={3} className="w-full rounded-lg border border-slate-300 px-4 py-3" />              <QuestionSupplementBuilder value={q.supplements} onChange={value => updateQuestion(q.id, { supplements: value })} disabled={saving} />
+
               <QuestionTableBuilder value={q.table_config} onChange={value => updateQuestion(q.id, { table_config: value })} disabled={saving} />
-              <QuestionSupplementBuilder value={q.supplements} onChange={value => updateQuestion(q.id, { supplements: value })} disabled={saving} />
               <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <summary className="cursor-pointer select-none text-sm font-medium text-slate-700">{tr("Leader Notes")} <span className="font-normal text-slate-500">{tr("(private · optional)")}</span>{q.leader_notes.trim() && <span className="ml-2 text-xs font-semibold text-indigo-700">{tr("Notes added")}</span>}</summary>
                 <label className="mt-3 block text-sm font-medium" htmlFor={`leader-notes-${q.id}`}>{tr("Notes for this question")}</label>
                 <textarea id={`leader-notes-${q.id}`} disabled={saving} value={q.leader_notes} onChange={e => updateQuestion(q.id, { leader_notes: e.target.value })} rows={4} className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-4 py-3" />
               </details>
             </>}
+            {block.type === "poll" && <PollEditor title={block.title} options={block.pollOptions ?? ["", ""]} disabled={saving} onChange={change => updateBlock(block.id, change)} />}
             {block.type === "slide" && <>
               <label className="block font-medium">{tr("Slide title")}<input disabled={saving} value={block.title} onChange={e => updateBlock(block.id, { title: e.target.value })} className="mt-2 w-full rounded-lg border p-3" /></label>
               <label className="block font-medium">{tr("Slide text")}<textarea disabled={saving} value={block.body} onChange={e => updateBlock(block.id, { body: e.target.value })} rows={5} className="mt-2 w-full rounded-lg border p-3" /></label>
@@ -461,12 +677,12 @@ export default function HostPage() {
                 onUploadStateChange={trackUpload}
               />
             </>}
-            {block.type !== "question" && <PresentationStyleEditor value={block} onChange={change => updateBlock(block.id, change)} disabled={saving} type={block.type} />}
+            {block.type !== "question" && block.type !== "poll" && <PresentationStyleEditor value={block} onChange={change => updateBlock(block.id, change)} disabled={saving} type={block.type} onUploadStateChange={trackUpload} />}
             </div>}
           </div>;
         })}
-        <div className="flex flex-wrap gap-2">
-          {(["question", "slide", "text", "image"] as const).map(type => <button key={type} type="button" disabled={saving} onClick={() => addBlock(type)} className="rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50">{`+ ${tr("Add")} ${tr(type)}`}</button>)}
+        <div className="hidden flex-wrap gap-2 sm:flex">
+          {(["question", "slide", "image", "poll"] as const).map(type => <button key={type} type="button" disabled={saving} onClick={() => addBlock(type)} className="rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50">{type === "poll" ? (language === "ro" ? "+ Adaugă sondaj" : "+ Add poll") : `+ ${tr("Add")} ${tr(type)}`}</button>)}
         </div>
       </section>
       <div className="mt-10 flex flex-wrap items-center gap-4">
@@ -478,5 +694,48 @@ export default function HostPage() {
       {message && <p role="status" className="mt-4 font-medium text-indigo-700">{message}</p>}
       <p className="mt-6 text-sm text-slate-500">{tr("New studies always start blank. Save Draft keeps a browser copy you can resume manually. Save to Supabase creates a new study in the database and clears that browser draft.")}</p>
     </div>
+      {/* Mobile-only editing toolbar. The desktop editor keeps its original controls. */}
+      <nav aria-label={language === "ro" ? "Instrumente rapide pentru studiu" : "Study quick tools"}
+        className="fixed inset-x-0 bottom-0 z-30 border-t border-indigo-200 bg-white/95 px-3 pt-2 shadow-[0_-8px_24px_rgba(15,23,42,0.12)] backdrop-blur-md sm:hidden"
+        style={{ paddingBottom: "max(0.5rem, env(safe-area-inset-bottom))" }}>
+        <div className="mx-auto max-w-3xl space-y-2">
+          <label className="flex items-center gap-2 text-xs font-medium text-slate-700">
+            <span className="shrink-0">{language === "ro" ? "Salt la:" : "Jump to:"}</span>
+            <select aria-label={language === "ro" ? "Alege blocul" : "Select a block"}
+              defaultValue="" key={draft.blocks.map(b => b.id).join(":")}
+              onChange={event => {
+                const targetId = event.target.value;
+                if (targetId) document.getElementById(`editor-block-${targetId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                event.target.value = "";
+              }}
+              className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm text-slate-800">
+              <option value="">{language === "ro" ? `Cuprins (${draft.blocks.length} blocuri)` : `Outline (${draft.blocks.length} blocks)`}</option>
+              {draft.blocks.map((block, index) => {
+                const question = block.type === "question" ? draft.questions.find(q => q.id === block.id) : null;
+                const title = question?.text || block.title || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : block.type);
+                return <option key={block.id} value={block.id}>{index + 1}. {title.slice(0, 60)}</option>;
+              })}
+            </select>
+            <button type="button" className="shrink-0 rounded-lg border border-slate-300 px-2 py-2 text-xs"
+              disabled={draft.blocks.length === 0}
+              onClick={() => setCollapsedIds(current => current.length === draft.blocks.length ? [] : draft.blocks.map(b => b.id))}>
+              {collapsedIds.length === draft.blocks.length && draft.blocks.length > 0
+                ? (language === "ro" ? "Extinde" : "Expand")
+                : (language === "ro" ? "Restrânge" : "Collapse")}
+            </button>
+          </label>
+          <div className="grid grid-cols-4 gap-1.5">
+            {(["question", "slide", "image", "poll"] as const).map(type => (
+              <button key={type} type="button" disabled={saving || uploadingCount > 0} onClick={() => addBlock(type)}
+                className="rounded-lg bg-indigo-50 px-1 py-2 text-xs font-semibold text-indigo-800 ring-1 ring-inset ring-indigo-200 disabled:opacity-40">
+                <span aria-hidden="true">＋</span> {type === "question" ? (language === "ro" ? "Întrebare" : "Question")
+                  : type === "slide" ? "Slide"
+                  : type === "image" ? (language === "ro" ? "Imagine" : "Image")
+                  : (language === "ro" ? "Sondaj" : "Poll")}
+              </button>
+            ))}
+          </div>
+        </div>
+      </nav>
   </main>{previewOpen && <StudyPreview draft={draft} onClose={() => setPreviewOpen(false)} />}</>;
 }

@@ -3,8 +3,13 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import { supabase } from "../../../lib/supabase";
-import AdminLink from "../../../components/AdminLink";
 import { useLanguage } from "../../../components/LanguageProvider";
+import LeaderGroupPanel from "../../../components/LeaderGroupPanel";
+import AccountDeleteButton from "../../../components/AccountDeleteButton";
+import LeaderQuestionsInbox from "../../../components/LeaderQuestionsInbox";
+import LeaderQuizPanel from "../../../components/LeaderQuizPanel";
+import LeaderSessionFeedbackInbox from "../../../components/LeaderSessionFeedbackInbox";
+import LeaderPlanningPanel from "../../../components/LeaderPlanningPanel";
 
 type Study = {
   id: string;
@@ -12,6 +17,8 @@ type Study = {
   passage: string | null;
   description: string | null;
   created_at: string;
+  is_locked: boolean;
+  deleted_at: string | null;
 };
 
 type StudyQuestion = {
@@ -29,6 +36,7 @@ type StudySession = {
   status: "waiting" | "live" | "ended";
   current_question: number;
   created_at: string;
+  is_locked: boolean;
 };
 
 export default function StudyDashboard() {
@@ -36,15 +44,29 @@ export default function StudyDashboard() {
   const [studies, setStudies] = useState<Study[]>([]);
   const [questions, setQuestions] = useState<StudyQuestion[]>([]);
   const [sessions, setSessions] = useState<StudySession[]>([]);
+  const [attendance, setAttendance] = useState<Record<string, { joined: number; online: number } | null>>({});
+  const [lockingSession, setLockingSession] = useState<string | null>(null);
+  const [lockingStudy, setLockingStudy] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [expandedStudy, setExpandedStudy] = useState<string | null>(null);
+  const [openStudies, setOpenStudies] = useState<string[]>([]);
+  const [expandedSessions, setExpandedSessions] = useState<string[]>([]);
   const [expandedSessionForm, setExpandedSessionForm] = useState<string | null>(null);
   const [sessionNames, setSessionNames] = useState<Record<string, string>>({});
   const [creatingSession, setCreatingSession] = useState<string | null>(null);
   const [deletingSession, setDeletingSession] = useState<string | null>(null);
   const [studyAction, setStudyAction] = useState<string | null>(null);
+  const [trashOpen, setTrashOpen] = useState(false);
+  const [studySearch, setStudySearch] = useState("");
+  const [studySort, setStudySort] = useState<"recent" | "oldest" | "title">("recent");
+  const [attendanceExporting, setAttendanceExporting] = useState<string | null>(null);
+  const [myHandle, setMyHandle] = useState("");
+  const [handleDraft, setHandleDraft] = useState("");
+  const [recipientHandles, setRecipientHandles] = useState<Record<string,string>>({});
+  const [sharingStudy, setSharingStudy] = useState<string | null>(null);
+  const [handleBusy, setHandleBusy] = useState(false);
   const [sessionMessage, setSessionMessage] = useState("");
   const [createdSession, setCreatedSession] = useState<{
     id: string;
@@ -57,7 +79,7 @@ export default function StudyDashboard() {
     const [studyResult, questionResult, sessionResult] = await Promise.all([
       supabase
         .from("studies")
-        .select("id, title, passage, description, created_at")
+        .select("id, title, passage, description, created_at, is_locked, deleted_at")
         .order("created_at", { ascending: false }),
       supabase
         .from("study_questions")
@@ -65,7 +87,7 @@ export default function StudyDashboard() {
         .order("question_number", { ascending: true }),
       supabase
         .from("study_sessions")
-        .select("id, study_id, session_name, join_code, status, current_question, created_at")
+        .select("id, study_id, session_name, join_code, status, current_question, created_at, is_locked")
         .order("created_at", { ascending: false }),
     ]);
 
@@ -79,7 +101,18 @@ export default function StudyDashboard() {
     } else {
       setStudies(studyResult.data ?? []);
       setQuestions(questionResult.data ?? []);
-      setSessions((sessionResult.data ?? []) as StudySession[]);
+      const loadedSessions = (sessionResult.data ?? []) as StudySession[];
+      setSessions(loadedSessions);
+      // The leader-only RPC supplies stable registered participant identities,
+      // not page views or transient online-presence events.
+      void Promise.all(loadedSessions.map(async (item) => {
+        const { data, error: presenceError } = await supabase.rpc("get_session_participant_status", { p_session_id: item.id });
+        return [item.id, presenceError ? null : {
+          joined: Array.isArray(data) ? data.length : 0,
+          online: Array.isArray(data) ? data.filter((v: {is_online?:boolean}) => v.is_online).length : 0,
+        }] as const;
+      })).then(results => setAttendance(Object.fromEntries(results)));
+
       setError("");
     }
   }, []);
@@ -95,6 +128,35 @@ export default function StudyDashboard() {
       active = false;
     };
   }, [loadDashboard]);
+
+  useEffect(() => {
+    let live = true;
+    void supabase.rpc("get_my_leader_handle").then(({ data, error }) => {
+      if (!live || error) return;
+      const handle = typeof data === "string" ? data : "";
+      setMyHandle(handle); setHandleDraft(handle);
+    });
+    return () => { live = false; };
+  }, []);
+
+  async function saveHandle() {
+    if (!handleDraft.trim() || handleBusy) return;
+    setHandleBusy(true); setSessionMessage("");
+    const { data, error: saveError } = await supabase.rpc("set_leader_handle", { p_handle: handleDraft.trim() });
+    if (saveError) setSessionMessage(saveError.message);
+    else { setMyHandle(String(data)); setHandleDraft(String(data)); setSessionMessage(language === "ro" ? "Numele de profil a fost salvat." : "Profile name saved."); }
+    setHandleBusy(false);
+  }
+
+  async function shareStudy(study: Study) {
+    const recipient = (recipientHandles[study.id] || "").trim();
+    if (!recipient || sharingStudy) return;
+    if (!window.confirm(language === "ro" ? `Trimiți o copie a studiului «${study.title}» către @${recipient}?` : `Share a copy of “${study.title}” with @${recipient}?`)) return;
+    setSharingStudy(study.id); setSessionMessage("");
+    const { error: shareError } = await supabase.rpc("share_study_template", { p_study_id: study.id, p_recipient_handle: recipient });
+    setSessionMessage(shareError ? shareError.message : (language === "ro" ? `Copia studiului a fost trimisă către @${recipient}.` : `Study copy shared with @${recipient}.`));
+    setSharingStudy(null);
+  }
 
   async function refreshDashboard() {
     if (refreshing) return;
@@ -112,6 +174,38 @@ export default function StudyDashboard() {
 
   function sessionsForStudy(studyId: string) {
     return sessions.filter((session) => session.study_id === studyId);
+  }
+
+  async function exportAttendance(session: StudySession, studyTitle: string) {
+    if (attendanceExporting) return;
+    setAttendanceExporting(session.id);
+    setSessionMessage("");
+    try {
+      const { data, error: exportError } = await supabase.rpc("get_session_participant_status", { p_session_id: session.id });
+      if (exportError) throw exportError;
+      if (!Array.isArray(data)) throw new Error("Unexpected attendance response");
+      // Do not export participant IDs or authentication tokens; only leader-visible names and attendance status.
+      const escapeCsv = (value: string) => `"${value.replace(/"/g, '""')}"`;
+      const rows = [
+        ["Study", "Session", "Session date", "Participant name", "Online at export", "Last seen"],
+        ...data.map((person: { display_name?: string; is_online?: boolean; last_seen_at?: string }) => [
+          studyTitle, session.session_name ?? "", new Date(session.created_at).toLocaleDateString("en-GB"),
+          person.display_name ?? "", person.is_online ? "Yes" : "No",
+          person.last_seen_at ? new Date(person.last_seen_at).toLocaleString("en-GB") : "",
+        ]),
+      ];
+      // Prefix spreadsheet formula characters to avoid CSV formula injection.
+      const safe = (value: string) => escapeCsv(/^[\s]*[=+@\-]/.test(value) ? `'${value}` : value);
+      const csv = "\uFEFF" + rows.map(row => row.map(safe).join(",")).join("\r\n");
+      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `attendance-${session.id}.csv`;
+      document.body.appendChild(anchor); anchor.click(); anchor.remove();
+      URL.revokeObjectURL(url);
+    } catch (caught) {
+      setSessionMessage(caught instanceof Error ? caught.message : "Unable to export attendance");
+    } finally { setAttendanceExporting(null); }
   }
 
   async function createSession(studyId: string) {
@@ -151,7 +245,7 @@ export default function StudyDashboard() {
             status: "waiting",
             current_question: 0,
           })
-          .select("id, study_id, session_name, join_code, status, current_question, created_at")
+          .select("id, study_id, session_name, join_code, status, current_question, created_at, is_locked")
           .single();
 
         if (!insertError && newSession) {
@@ -208,39 +302,79 @@ export default function StudyDashboard() {
       await loadDashboard();
       setSessionMessage(`${t("hostDashboard.duplicated")} "${study.title}".`);
     } catch (e) {
-      if (newId) await supabase.from("studies").delete().eq("id", newId);
+      if (newId) await supabase.rpc("move_study_to_trash", { p_study_id: newId });
       setSessionMessage(`${t("hostDashboard.duplicateFailure")} ${e instanceof Error ? e.message : t("hostDashboard.unknownError")}`);
     } finally {
       setStudyAction(null);
     }
   }
 
+  async function toggleStudyLock(study: Study) {
+    if (lockingStudy || studyAction) return;
+    setLockingStudy(study.id);
+    setSessionMessage("");
+    const { data, error: lockError } = await supabase.from("studies")
+      .update({ is_locked: !study.is_locked })
+      .eq("id", study.id).eq("is_locked", study.is_locked)
+      .select("id,is_locked").single();
+    if (lockError || !data) {
+      setSessionMessage(lockError?.message ?? (language === "ro" ? "Nu s-a putut modifica blocarea studiului." : "Could not change the study lock."));
+    } else {
+      setStudies(old => old.map(item => item.id === study.id ? { ...item, is_locked: data.is_locked } : item));
+    }
+    setLockingStudy(null);
+  }
+
   async function deleteStudy(study: Study) {
     if (studyAction) return;
+    if (study.is_locked) {
+      setSessionMessage(language === "ro" ? "Deblochează studiul înainte de ștergere." : "Unlock the study first.");
+      return;
+    }
     if (sessionsForStudy(study.id).length > 0) {
       setSessionMessage(t("hostDashboard.hasSessions"));
       return;
     }
-    if (!window.confirm(`${t("hostDashboard.confirmStudyPrefix")} "${study.title}" ${t("hostDashboard.confirmStudySuffix")}`)) return;
+    if (!window.confirm(language === "ro"
+      ? `Muți studiul «${study.title}» în Coș? Îl vei putea recupera ulterior.`
+      : `Move “${study.title}” to Trash? You can restore it later.`)) return;
     setStudyAction(study.id);
-    setSessionMessage("");
-    try {
-      const { error: questionsError } = await supabase.from("study_questions").delete().eq("study_id", study.id);
-      if (questionsError) throw new Error(questionsError.message);
-      const { data, error: studyError } = await supabase.from("studies").delete().eq("id", study.id).select("id");
-      if (studyError) throw new Error(studyError.message);
-      if (!data?.length) throw new Error(t("hostDashboard.notDeleted"));
-      await loadDashboard();
-      setSessionMessage(`${t("hostDashboard.deleted")} "${study.title}".`);
-    } catch (e) {
-      setSessionMessage(`${t("hostDashboard.deleteStudyFailure")} ${e instanceof Error ? e.message : t("hostDashboard.unknownError")}`);
-      await loadDashboard();
-    } finally {
-      setStudyAction(null);
+    const { error: rpcError } = await supabase.rpc("move_study_to_trash", { p_study_id: study.id });
+    setSessionMessage(rpcError ? rpcError.message : (language === "ro" ? "Studiul a fost mutat în Coș." : "Study moved to Trash."));
+    if (!rpcError) await loadDashboard();
+    setStudyAction(null);
+  }
+
+  async function restoreStudy(study: Study) {
+    if (studyAction) return;
+    setStudyAction(study.id);
+    const { error: rpcError } = await supabase.rpc("restore_trashed_study", { p_study_id: study.id });
+    setSessionMessage(rpcError ? rpcError.message : (language === "ro" ? "Studiul a fost recuperat." : "Study restored."));
+    if (!rpcError) await loadDashboard();
+    setStudyAction(null);
+  }
+
+  async function toggleSessionLock(savedSession: StudySession) {
+    if (lockingSession || deletingSession) return;
+    setLockingSession(savedSession.id);
+    const next = !savedSession.is_locked;
+    const { data, error: lockError } = await supabase.from("study_sessions")
+      .update({ is_locked: next }).eq("id", savedSession.id).eq("is_locked", !next)
+      .select("id, is_locked").single();
+    if (lockError || !data) {
+      setSessionMessage(lockError?.message ?? (language === "ro" ? "Nu s-a putut schimba blocarea." : "Could not change session lock."));
+    } else {
+      setSessions(old => old.map(s => s.id === savedSession.id ? { ...s, is_locked: data.is_locked } : s));
+      setSessionMessage("");
     }
+    setLockingSession(null);
   }
 
   async function deleteSession(savedSession: StudySession) {
+    if (savedSession.is_locked) {
+      setSessionMessage(language === "ro" ? "Deblochează sesiunea înainte de ștergere." : "Unlock the session before deleting it.");
+      return;
+    }
     if (deletingSession || creatingSession) return;
 
     const sessionName = savedSession.session_name || t("hostDashboard.defaultSession");
@@ -257,6 +391,7 @@ export default function StudyDashboard() {
         .from("study_sessions")
         .delete()
         .eq("id", savedSession.id)
+        .eq("is_locked", false)
         .select("id");
 
       if (deleteError) {
@@ -280,23 +415,36 @@ export default function StudyDashboard() {
     }
   }
 
+  const matchingStudies = studies.filter(study => !study.deleted_at &&
+    [study.title, study.passage, study.description].some(value => (value ?? "").toLocaleLowerCase().includes(studySearch.trim().toLocaleLowerCase()))
+  ).sort((a,b) => studySort === "title" ? a.title.localeCompare(b.title)
+    : studySort === "oldest" ? a.created_at.localeCompare(b.created_at) : b.created_at.localeCompare(a.created_at));
+
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900">
-      <header className="border-b border-slate-200 bg-white">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-5">
-          <Link href="/" className="text-xl font-bold text-indigo-700">
-            {t("hostDashboard.homeTitle")}
-          </Link>
-          <Link
-            href="/host"
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-          >
-            {t("hostDashboard.createStudy")}
-          </Link>
+      <section className="mx-auto mt-5 max-w-5xl rounded-xl border border-indigo-200 bg-white p-4 shadow-sm sm:px-6">
+        <h2 className="font-semibold">{language === "ro" ? "Profil de leader · distribuirea studiilor" : "Leader profile · study sharing"}</h2>
+        <p className="mt-1 text-sm text-slate-600">{language === "ro" ? "Alege un nume unic. Alți leaderi îți pot trimite copii ale studiilor, fără sesiuni sau notițele participanților." : "Choose a unique name. Other leaders can share study copies with you, without sessions or participant notes."}</p>
+        <div className="mt-3 flex flex-wrap items-center gap-2">
+          <input aria-label={language === "ro" ? "Nume de profil" : "Profile name"} maxLength={30} value={handleDraft} onChange={e => setHandleDraft(e.target.value)} placeholder="ex. tim_bible" className="min-w-0 flex-1 rounded-lg border px-3 py-2 sm:max-w-xs" />
+          <button type="button" disabled={handleBusy || !handleDraft.trim()} onClick={() => void saveHandle()} className="rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700 disabled:opacity-40">{language === "ro" ? "Salvează numele" : "Save name"}</button>
         </div>
-      </header>
+        {myHandle && <p className="mt-2 text-sm text-indigo-800">@{myHandle}</p>}
+      </section>
 
-      <div className="mx-auto max-w-5xl px-6 py-10">
+
+      <div className="mx-auto max-w-5xl px-6">
+        <LeaderGroupPanel />
+        <LeaderQuestionsInbox />
+        <LeaderSessionFeedbackInbox />
+        <LeaderQuizPanel />
+        <LeaderPlanningPanel />
+        <details className="mt-4 rounded-xl border border-red-100 bg-white p-4"><summary className="cursor-pointer text-sm font-medium text-red-700">{language === "ro" ? "Cont · ștergere" : "Account · deletion"}</summary><p className="my-2 text-sm text-slate-600">{language === "ro" ? "Contul poate fi șters dacă nu este un cont administrator protejat. Studiile vor fi păstrate pentru administrator." : "Non-admin accounts can be deleted. Study templates remain for the administrator."}</p><AccountDeleteButton /></details>
+      </div>
+      <div id="leader-studies" className="mx-auto max-w-5xl px-6 py-10">
+        <div className="mb-5 flex justify-end">
+          <Link href="/host" className="rounded-lg bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700">{t("hostDashboard.createStudy")}</Link>
+        </div>
         <div className="mb-8 flex flex-wrap items-start justify-between gap-4">
           <div>
             <h1 className="text-3xl font-bold">{t("hostDashboard.myStudies")}</h1>
@@ -305,7 +453,6 @@ export default function StudyDashboard() {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <AdminLink />
             <button
               type="button"
               onClick={refreshDashboard}
@@ -324,7 +471,7 @@ export default function StudyDashboard() {
           </p>
         )}
 
-        {!loading && !error && studies.length === 0 && (
+        {!loading && !error && studies.filter(study => !study.deleted_at).length === 0 && (
           <div className="rounded-xl border border-slate-200 bg-white p-8 text-center">
             <p className="mb-4 text-slate-600">{t("hostDashboard.empty")}</p>
             <Link href="/host" className="font-medium text-indigo-700 hover:underline">
@@ -335,7 +482,18 @@ export default function StudyDashboard() {
 
         {!loading && !error && (
           <div className="space-y-5">
-            {studies.map((study) => {
+            <div className="flex flex-wrap gap-3 rounded-xl border border-slate-200 bg-white p-4">
+              <label className="min-w-0 flex-1 text-sm font-medium">{language === "ro" ? "Caută studii" : "Search studies"}
+                <input type="search" value={studySearch} onChange={event => setStudySearch(event.target.value)} placeholder={language === "ro" ? "Titlu, pasaj, descriere…" : "Title, passage, description…"} className="mt-1 w-full rounded-lg border p-2" />
+              </label>
+              <label className="text-sm font-medium">{language === "ro" ? "Ordonează" : "Sort"}
+                <select value={studySort} onChange={event => setStudySort(event.target.value as typeof studySort)} className="mt-1 block rounded-lg border p-2">
+                  <option value="recent">{language === "ro" ? "Recente" : "Newest"}</option><option value="oldest">{language === "ro" ? "Vechi" : "Oldest"}</option><option value="title">A–Z</option>
+                </select>
+              </label>
+            </div>
+            {matchingStudies.length === 0 && studies.some(study => !study.deleted_at) && <p className="rounded-lg border bg-white p-4 text-slate-600">{language === "ro" ? "Niciun studiu nu corespunde căutării." : "No studies match your search."}</p>}
+            {matchingStudies.map((study) => {
               const studyQuestions = questionsForStudy(study.id);
               const studySessions = sessionsForStudy(study.id);
               const expanded = expandedStudy === study.id;
@@ -345,8 +503,14 @@ export default function StudyDashboard() {
                   key={study.id}
                   className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm"
                 >
-                  <h2 className="text-xl font-semibold">{study.title}</h2>
-                  {study.passage && <p className="mt-1 text-indigo-700">{study.passage}</p>}
+                  <button type="button" className="flex w-full items-center justify-between gap-3 text-left" aria-expanded={openStudies.includes(study.id)} aria-controls={`study-controls-${study.id}`}
+                    onClick={() => setOpenStudies(current => current.includes(study.id) ? current.filter(id => id !== study.id) : [...current, study.id])}>
+                    <span className="min-w-0"><span className="block break-words text-xl font-semibold">{study.is_locked ? "🔒 " : ""}{study.title}</span>
+                      {study.passage && <span className="mt-1 block text-indigo-700">{study.passage}</span>}
+                      <span className="mt-2 block text-sm text-slate-500">{studyQuestions.length} {t("hostDashboard.discussionQuestions")} · {studySessions.length} {t("hostDashboard.savedSessions").toLowerCase()}</span></span>
+                    <span aria-hidden="true" className="shrink-0 text-slate-600">{openStudies.includes(study.id) ? "▴" : "▾"}</span>
+                  </button>
+                  <div id={`study-controls-${study.id}`} hidden={!openStudies.includes(study.id)}>
                   {study.description && (
                     <p className="mt-3 text-slate-600">{study.description}</p>
                   )}
@@ -362,6 +526,11 @@ export default function StudyDashboard() {
                   </button>
 
                   <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button type="button" onClick={() => void toggleStudyLock(study)} disabled={lockingStudy !== null || studyAction !== null}
+                      aria-pressed={study.is_locked}
+                      className="rounded-lg border border-amber-400 px-4 py-2 font-medium text-amber-900 hover:bg-amber-50 disabled:opacity-50">
+                      {study.is_locked ? (language === "ro" ? "🔒 Deblochează studiul" : "🔒 Unlock study") : (language === "ro" ? "🔓 Blochează studiul" : "🔓 Lock study")}
+                    </button>
                     <Link href={`/host/study/${study.id}/edit`} className="rounded-lg border border-slate-300 px-4 py-2 font-medium hover:bg-slate-50">
                       {t("hostDashboard.editStudy")}
                     </Link>
@@ -369,7 +538,11 @@ export default function StudyDashboard() {
                       className="rounded-lg border border-slate-300 px-4 py-2 font-medium hover:bg-slate-50 disabled:opacity-50">
                       {studyAction === study.id ? t("hostDashboard.working") : t("hostDashboard.duplicate")}
                     </button>
-                    <button type="button" onClick={() => void deleteStudy(study)} disabled={studyAction !== null}
+                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-indigo-200 p-2">
+                      <input aria-label={language === "ro" ? "Numele destinatarului" : "Recipient profile name"} value={recipientHandles[study.id] || ""} onChange={e => setRecipientHandles(old => ({...old,[study.id]:e.target.value}))} placeholder="@leader" className="w-32 rounded border px-2 py-2 text-sm" />
+                      <button type="button" disabled={sharingStudy !== null || !recipientHandles[study.id]?.trim()} onClick={() => void shareStudy(study)} className="rounded-lg border border-indigo-600 px-3 py-2 text-sm font-medium text-indigo-700 disabled:opacity-40">{sharingStudy === study.id ? "…" : language === "ro" ? "Trimite o copie" : "Share copy"}</button>
+                    </div>
+                    <button type="button" onClick={() => void deleteStudy(study)} disabled={studyAction !== null || study.is_locked}
                       className="rounded-lg border border-red-300 px-4 py-2 font-medium text-red-700 hover:bg-red-50 disabled:opacity-50">
                       {t("hostDashboard.deleteStudy")}
                     </button>
@@ -459,9 +632,15 @@ export default function StudyDashboard() {
                   )}
 
                   <section className="mt-6">
-                    <h3 className="text-lg font-semibold">
-                      {t("hostDashboard.savedSessions")} ({studySessions.length})
-                    </h3>
+                    <button type="button"
+                      aria-expanded={expandedSessions.includes(study.id)}
+                      aria-controls={`saved-sessions-${study.id}`}
+                      onClick={() => setExpandedSessions(old => old.includes(study.id) ? old.filter(id => id !== study.id) : [...old, study.id])}
+                      className="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-left font-semibold hover:bg-slate-100">
+                      <span>{t("hostDashboard.savedSessions")} ({studySessions.length})</span>
+                      <span aria-hidden="true">{expandedSessions.includes(study.id) ? "▴" : "▾"}</span>
+                    </button>
+                    <div id={`saved-sessions-${study.id}`} hidden={!expandedSessions.includes(study.id)}>
                     {studySessions.length === 0 ? (
                       <p className="mt-3 text-sm text-slate-500">
                         {t("hostDashboard.noSessions")}
@@ -499,6 +678,10 @@ export default function StudyDashboard() {
                             <p className="mt-1 text-sm text-slate-600">
                               {savedSession.current_question} {t("hostDashboard.of")} {studyQuestions.length} {t("hostDashboard.questionsRevealed")}
                             </p>
+                            <p className="mt-1 text-sm text-slate-700">
+                              {language === "ro" ? "Participanți înscriși" : "Participants joined"}: <strong>{attendance[savedSession.id]?.joined ?? "—"}</strong>
+                              {savedSession.status === "live" && <> · {language === "ro" ? "Online" : "Online"}: <strong>{attendance[savedSession.id]?.online ?? "—"}</strong></>}
+                            </p>
                             <p className="mt-1 text-xs text-slate-500">
                               {t("hostDashboard.created")} {new Date(savedSession.created_at).toLocaleString(language === "ro" ? "ro-RO" : "en-US")}
                             </p>
@@ -518,10 +701,21 @@ export default function StudyDashboard() {
                               >
                                 {t("hostDashboard.copyCode")}
                               </button>
+                              <button type="button" onClick={() => void exportAttendance(savedSession, study.title)}
+                                disabled={attendanceExporting !== null}
+                                className="text-sm font-semibold text-indigo-700 hover:underline disabled:opacity-40">
+                                {attendanceExporting === savedSession.id ? (language === "ro" ? "Se exportă…" : "Exporting…") : (language === "ro" ? "Descarcă prezența CSV" : "Download attendance CSV")}
+                              </button>
+                              <button type="button" onClick={() => void toggleSessionLock(savedSession)}
+                                disabled={lockingSession !== null || deletingSession !== null}
+                                aria-pressed={savedSession.is_locked}
+                                className="text-sm font-semibold text-indigo-700 hover:underline disabled:opacity-40">
+                                {savedSession.is_locked ? (language === "ro" ? "🔒 Deblochează" : "🔒 Unlock") : (language === "ro" ? "🔓 Blochează" : "🔓 Lock")}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => void deleteSession(savedSession)}
-                                disabled={deletingSession !== null || creatingSession !== null}
+                                disabled={deletingSession !== null || creatingSession !== null || savedSession.is_locked}
                                 className="text-sm font-medium text-red-600 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                               >
                                 {deletingSession === savedSession.id
@@ -533,11 +727,44 @@ export default function StudyDashboard() {
                         ))}
                       </div>
                     )}
+                    </div>
                   </section>
+                  </div>
                 </article>
               );
             })}
           </div>
+        )}
+
+        {!loading && !error && (
+          <section className="mt-7 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <button type="button" className="flex w-full items-center justify-between gap-3 text-left font-semibold"
+              aria-expanded={trashOpen} onClick={() => setTrashOpen(open => !open)}>
+              <span>{language === "ro" ? "Coș · Studii șterse" : "Trash · Deleted studies"} ({studies.filter(study => Boolean(study.deleted_at)).length})</span>
+              <span aria-hidden="true">{trashOpen ? "▴" : "▾"}</span>
+            </button>
+            {trashOpen && (
+              <div className="mt-4 space-y-3">
+                {studies.filter(study => Boolean(study.deleted_at)).length === 0 ? (
+                  <p className="text-sm text-slate-500">{language === "ro" ? "Coșul este gol." : "Trash is empty."}</p>
+                ) : studies.filter(study => Boolean(study.deleted_at)).map(study => (
+                  <div key={study.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4">
+                    <div className="min-w-0">
+                      <p className="break-words font-medium">{study.title}</p>
+                      <p className="mt-1 text-xs text-slate-500">{language === "ro" ? "Mutat în Coș" : "Moved to Trash"}: {study.deleted_at ? new Date(study.deleted_at).toLocaleString("en-GB") : ""}</p>
+                    </div>
+                    <button type="button" onClick={() => void restoreStudy(study)} disabled={studyAction !== null}
+                      className="rounded-lg border border-indigo-600 px-4 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-40">
+                      {studyAction === study.id ? "…" : (language === "ro" ? "Recuperează studiul" : "Restore study")}
+                    </button>
+                  </div>
+                ))}
+                <p className="text-xs text-slate-500">{language === "ro"
+                  ? "Studiile din Coș sunt păstrate până la o ștergere definitivă efectuată separat. Sesiunile existente nu sunt șterse."
+                  : "Trashed studies remain recoverable until separately purged. Existing sessions are not deleted."}</p>
+              </div>
+            )}
+          </section>
         )}
 
         {sessionMessage && (

@@ -4,10 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import { useEditorTranslation } from "./EditorTranslation";
 import type { QuestionTableConfig } from "./QuestionTableBuilder";
 import type { SupplementItem } from "./QuestionSupplementBuilder";
-import { getPresentationFontSizes, type PresentationContent } from "./PresentationBlocks";
+import { PresentationPreview, getPresentationFontSizes, type PresentationContent } from "./PresentationBlocks";
 
 export type PreviewQuestion = { id: string; text: string; leader_notes: string; table_config: QuestionTableConfig | null; supplements: SupplementItem[] };
-export type PreviewBlock = { id: string; type: "question" | "slide" | "text" | "image"; title: string; body: string; imageUrl: string } & PresentationContent;
+export type PreviewBlock = { id: string; type: "question" | "slide" | "text" | "image" | "poll"; title: string; body: string; imageUrl: string } & PresentationContent;
 export type PreviewDraft = { title: string; passage: string; description: string; leader_notes: string; questions: PreviewQuestion[]; blocks: PreviewBlock[] };
 
 // Read-only preview uses the live editor state; no save or database request is needed.
@@ -76,7 +76,7 @@ export default function StudyPreview({ draft, onClose }: { draft: PreviewDraft; 
           const safeBackground = background?.startsWith("#") ? background : undefined;
           const safeTextColor = textColor?.startsWith("#") ? textColor : undefined;
           return <section key={block.id} className="overflow-hidden rounded-xl border bg-white shadow-sm">
-            <div className="border-b bg-slate-100 px-5 py-2 text-xs font-semibold uppercase tracking-wide text-slate-600">{index + 1} / {draft.blocks.length} · {block.type === "question" ? `${tr("Discussion question")} ${currentQuestionNumber}` : tr(block.type)}</div>
+            <div className="border-b bg-slate-100 px-5 py-2 text-xs font-semibold uppercase tracking-wide text-slate-600">{index + 1} / {draft.blocks.length} · {block.type === "question" ? `${tr("Discussion question")} ${currentQuestionNumber}` : block.type === "poll" ? "Poll / Sondaj" : tr(block.type)}</div>
             <div className="p-6" style={block.type !== "question" ? { backgroundColor: safeBackground, color: safeTextColor, textAlign } : undefined}>
               {block.type === "question" && <>
                 <h3 className="text-xl font-semibold whitespace-pre-wrap">{currentQuestionNumber}. {formatText(question?.text ?? "")}</h3>
@@ -88,8 +88,9 @@ export default function StudyPreview({ draft, onClose }: { draft: PreviewDraft; 
                   </div>)}</div>}
                 {showLeaderNotes && question?.leader_notes && <aside className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-4"><strong className="text-amber-900">{tr("Leader notes")}</strong><p className="mt-2 whitespace-pre-wrap">{question.leader_notes}</p></aside>}
               </>}
-              {block.type === "slide" && <div className="flex min-h-48 flex-col justify-center"><h3 className="font-bold whitespace-pre-wrap break-words leading-tight" style={{ fontSize: sizes.title, fontWeight: block.bold ? 800 : 700 }}>{block.title}</h3><p className="mt-4 whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: sizes.body, fontWeight: block.bold ? 700 : 400 }}>{formatText(block.body)}</p></div>}
-              {block.type === "text" && <><h3 className="font-bold break-words" style={{ fontSize: sizes.title, fontWeight: block.bold ? 800 : 700 }}>{block.title}</h3><p className="mt-3 whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: sizes.body, fontWeight: block.bold ? 700 : 400 }}>{formatText(block.body)}</p></>}
+              {block.type === "poll" && <section className="space-y-3"><h3 className="text-xl font-semibold">{block.title}</h3>{(block.pollOptions ?? []).map((option, i) => <p key={i} className="rounded-lg border bg-slate-50 p-3">{i + 1}. {option}</p>)}</section>}
+              {block.type === "slide" && <PresentationPreview content={block} type="slide" compact />}
+              {block.type === "text" && <><h3 className="font-bold break-words" style={{ fontSize: sizes.title, fontWeight: block.bold ? 800 : 700, fontStyle: block.italic ? "italic" : "normal" }}>{block.title}</h3><p className="mt-3 whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: sizes.body, fontWeight: block.bold ? 700 : 400, fontStyle: block.italic ? "italic" : "normal" }}>{formatText(block.body)}</p></>}
               {block.type === "image" && <>{/* eslint-disable-next-line @next/next/no-img-element */}<img src={block.imageUrl} alt={block.title || tr("Study illustration")} className="mx-auto max-h-[65vh] max-w-full rounded-lg object-contain" />{block.title && <p className="mt-3 font-medium break-words" style={{ fontSize: sizes.title, fontWeight: block.bold ? 800 : 500 }}>{block.title}</p>}</>}
               {showLeaderNotes && block.type !== "question" && block.leaderNotes && <aside className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-4 text-left text-slate-900"><strong className="text-amber-900">{tr("Leader notes")}</strong><p className="mt-2 whitespace-pre-wrap">{block.leaderNotes}</p></aside>}
             </div>
