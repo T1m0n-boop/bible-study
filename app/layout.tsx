@@ -8,6 +8,7 @@ import SiteNavigation from "../components/SiteNavigation";
 import { LanguageProvider } from "../components/LanguageProvider";
 import LanguageSwitcher from "../components/LanguageSwitcher";
 import PwaRegistration from "../components/PwaRegistration";
+import { Analytics } from "@vercel/analytics/next";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -57,6 +58,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
           </Suspense>
           {children}
         </LanguageProvider>
+        <Analytics />
       </body>
     </html>
   );
