@@ -11,7 +11,7 @@ import StudyPreview from "../../../../../components/StudyPreview";
 import { supabase } from "../../../../../lib/supabase";
 import { CURRENT_STUDY_FORMAT, upgradeLegacyDraft, type StudyUpgradeResult } from "../../../../../lib/studyFormat";
 import QuestionTableBuilder, { type QuestionTableConfig, validateQuestionTable, normalizeQuestionTable } from "../../../../../components/QuestionTableBuilder";
-import { PresentationStyleEditor, type PresentationContent } from "../../../../../components/PresentationBlocks";
+import { PresentationStyleEditor, SlideTextEditor, type PresentationContent } from "../../../../../components/PresentationBlocks";
 import QuestionChoiceEditor, { type ChoiceMode } from "../../../../../components/QuestionChoiceEditor";
 import QuestionSupplementBuilder, { type SupplementItem, validateSupplementItems } from "../../../../../components/QuestionSupplementBuilder";
 
@@ -42,7 +42,7 @@ function emptyQuestion(): StudyQuestion {
   return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [], choiceMode: "text", choiceOptions: [], correctAnswers: [] };
 }
 function newBlock(type: ContentBlock["type"], id = crypto.randomUUID()): ContentBlock {
-  return { id, type, title: "", body: "", imageUrl: "", pollOptions: type === "poll" ? ["", ""] : undefined };
+  return { id, type, title: "", body: "", imageUrl: "", immersive: type === "slide" ? true : undefined, pollOptions: type === "poll" ? ["", ""] : undefined };
 }
 function emptyDraft(): StudyDraft {
   return { title: "", passage: "", description: "", leader_notes: "", introSlide: null, questions: [], blocks: [] };
@@ -394,6 +394,8 @@ export default function EditStudyClient() {
             imageX: typeof content.imageX === "number" ? content.imageX : undefined,
             imageY: typeof content.imageY === "number" ? content.imageY : undefined,
             imageZoom: typeof content.imageZoom === "number" ? content.imageZoom : undefined,
+            backgroundFit: content.backgroundFit as PresentationContent["backgroundFit"],
+            slideTexts: Array.isArray(content.slideTexts) ? content.slideTexts as PresentationContent["slideTexts"] : undefined,
             textX: typeof content.textX === "number" ? content.textX : undefined,
             textY: typeof content.textY === "number" ? content.textY : undefined,
             textWidth: typeof content.textWidth === "number" ? content.textWidth : undefined,
@@ -509,7 +511,7 @@ export default function EditStudyClient() {
     if (!draft.blocks.length) { setMessage(tr("Add at least one content block.")); return; }
     if (draft.questions.some(q => !q.text.trim())) { setMessage(tr("Please complete all questions.")); return; }
     for (const b of draft.blocks) {
-      if (b.type === "slide" && !b.title.trim() && !b.body.trim()) { setMessage(tr("Each slide needs a title or text.")); return; }
+      if (b.type === "slide" && !(Array.isArray(b.slideTexts) ? b.slideTexts.some(section => section.text.trim()) : (b.title.trim() || b.body.trim()))) { setMessage(tr("Each slide needs a title or text.")); return; }
       if (b.type === "poll" && (!b.title.trim() || !Array.isArray(b.pollOptions) || b.pollOptions.length < 2 || b.pollOptions.length > 8 || b.pollOptions.some(o => !o.trim()) || new Set(b.pollOptions.map(o => o.trim().toLowerCase())).size !== b.pollOptions.length)) { setMessage(language === "ro" ? "Completează întrebarea și 2–8 variante distincte pentru sondaj." : "Complete the poll question and 2–8 distinct options."); return; }
       if (b.type === "text" && !b.body.trim()) { setMessage(tr("Each text section needs content.")); return; }
       if (b.type === "image") {
@@ -609,7 +611,7 @@ export default function EditStudyClient() {
       const blockRows = draft.blocks.map((b, sort_order) => ({
         study_id: studyId, block_type: b.type, sort_order,
         question_id: b.type === "question" ? b.id : null,
-        content: b.type === "question" ? (() => { const q = draft.questions.find(q => q.id === b.id); return { choiceMode: q?.choiceMode ?? "text", choiceOptions: q?.choiceOptions ?? [] }; })() : { title: b.title.trim(), body: b.body.trim(), imageUrl: b.imageUrl.trim(), background: b.background, textColor: b.textColor, textAlign: b.textAlign, fontSize: b.fontSize, bold: b.bold, italic: b.italic, backgroundImage: b.backgroundImage, backgroundOverlay: b.backgroundOverlay, imageX: b.imageX, imageY: b.imageY, imageZoom: b.imageZoom, textX: b.textX, textY: b.textY, textWidth: b.textWidth, immersive: b.immersive, leaderNotes: b.leaderNotes?.trim() || "", pollOptions: b.type === "poll" ? b.pollOptions?.map(o => o.trim()) : undefined },
+        content: b.type === "question" ? (() => { const q = draft.questions.find(q => q.id === b.id); return { choiceMode: q?.choiceMode ?? "text", choiceOptions: q?.choiceOptions ?? [] }; })() : { title: b.title.trim(), body: b.body.trim(), imageUrl: b.imageUrl.trim(), background: b.background, textColor: b.textColor, textAlign: b.textAlign, fontSize: b.fontSize, bold: b.bold, italic: b.italic, backgroundImage: b.backgroundImage, backgroundOverlay: b.backgroundOverlay, imageX: b.imageX, imageY: b.imageY, imageZoom: b.imageZoom, backgroundFit: b.backgroundFit, slideTexts: b.slideTexts, textX: b.textX, textY: b.textY, textWidth: b.textWidth, immersive: b.immersive, leaderNotes: b.leaderNotes?.trim() || "", pollOptions: b.type === "poll" ? b.pollOptions?.map(o => o.trim()) : undefined },
       }));
       const { error: blockError } = await supabase.from("study_content_blocks").insert(blockRows);
       if (blockError) throw new Error(blockError.message);
@@ -821,10 +823,7 @@ export default function EditStudyClient() {
               </details>
             </>}
             {block.type === "poll" && <PollEditor title={block.title} options={block.pollOptions ?? ["", ""]} disabled={saving || hasSessions || studyLocked || futureFormat} onChange={change => updateBlock(block.id, change)} />}
-            {block.type === "slide" && <>
-              <label className="block font-medium">{tr("Slide title")}<input disabled={saving || hasSessions || studyLocked || futureFormat} value={block.title} onChange={e => updateBlock(block.id, { title: e.target.value })} className="mt-2 w-full rounded-lg border p-3" /></label>
-              <label className="block font-medium">{tr("Slide text")}<textarea disabled={saving || hasSessions || studyLocked || futureFormat} value={block.body} onChange={e => updateBlock(block.id, { body: e.target.value })} rows={5} className="mt-2 w-full rounded-lg border p-3" /></label>
-            </>}
+            {block.type === "slide" && <SlideTextEditor value={block} onChange={change => updateBlock(block.id, change)} disabled={saving || hasSessions || studyLocked || futureFormat} />}
             {block.type === "text" && <>
               <label className="block font-medium">{tr("Section title (optional)")}<input disabled={saving || hasSessions || studyLocked || futureFormat} value={block.title} onChange={e => updateBlock(block.id, { title: e.target.value })} className="mt-2 w-full rounded-lg border p-3" /></label>
               <label className="block font-medium">{tr("Text / Bible passage")}<textarea disabled={saving || hasSessions || studyLocked || futureFormat} value={block.body} onChange={e => updateBlock(block.id, { body: e.target.value })} rows={5} className="mt-2 w-full rounded-lg border p-3" /></label>

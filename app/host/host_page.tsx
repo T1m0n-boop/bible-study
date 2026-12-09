@@ -10,7 +10,7 @@ import { useStudyHistory } from "../../components/useStudyHistory";
 import { supabase } from "../../lib/supabase";
 import { upgradeLegacyDraft } from "../../lib/studyFormat";
 import QuestionTableBuilder, { type QuestionTableConfig, validateQuestionTable, normalizeQuestionTable } from "../../components/QuestionTableBuilder";
-import { PresentationStyleEditor, type PresentationContent } from "../../components/PresentationBlocks";
+import { PresentationStyleEditor, SlideTextEditor, type PresentationContent } from "../../components/PresentationBlocks";
 import QuestionChoiceEditor, { type ChoiceMode } from "../../components/QuestionChoiceEditor";
 import QuestionSupplementBuilder, { type SupplementItem, validateSupplementItems } from "../../components/QuestionSupplementBuilder";
 
@@ -42,7 +42,7 @@ function emptyQuestion(): StudyQuestion {
   return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [], choiceMode: "text", choiceOptions: [], correctAnswers: [] };
 }
 function newBlock(type: ContentBlock["type"], id = crypto.randomUUID()): ContentBlock {
-  return { id, type, title: "", body: "", imageUrl: "", pollOptions: type === "poll" ? ["", ""] : undefined };
+  return { id, type, title: "", body: "", imageUrl: "", immersive: type === "slide" ? true : undefined, pollOptions: type === "poll" ? ["", ""] : undefined };
 }
 function emptyDraft(): StudyDraft {
   // Start with no content. Leaders choose whether to begin with a question,
@@ -476,7 +476,7 @@ export default function HostPage() {
     if (!value.blocks.length) return tr("Add at least one content block.");
     if (value.questions.some(q => !q.text.trim())) return tr("Please fill in all discussion questions.");
     for (const block of value.blocks) {
-      if (block.type === "slide" && !block.title.trim() && !block.body.trim()) return tr("Each slide needs a title or text.");
+      if (block.type === "slide" && !(Array.isArray(block.slideTexts) ? block.slideTexts.some(section => section.text.trim()) : (block.title.trim() || block.body.trim()))) return tr("Each slide needs a title or text.");
       if (block.type === "poll" && (!block.title.trim() || !Array.isArray(block.pollOptions) || block.pollOptions.length < 2 || block.pollOptions.length > 8 || block.pollOptions.some(o => !o.trim()) || new Set(block.pollOptions.map(o => o.trim().toLowerCase())).size !== block.pollOptions.length)) return language === "ro" ? "Completează întrebarea și 2–8 variante distincte pentru sondaj." : "Complete the poll question and provide 2–8 distinct answers.";
       if (block.type === "text" && !block.body.trim()) return tr("Each text section needs content.");
       if (block.type === "image") {
@@ -578,7 +578,7 @@ export default function HostPage() {
             body: block.body.trim(),
             imageUrl: block.imageUrl.trim(),
             background: block.background, textColor: block.textColor, textAlign: block.textAlign,
-            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, imageX: block.imageX, imageY: block.imageY, imageZoom: block.imageZoom, textX: block.textX, textY: block.textY, textWidth: block.textWidth, immersive: block.immersive, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
+            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, imageX: block.imageX, imageY: block.imageY, imageZoom: block.imageZoom, backgroundFit: block.backgroundFit, slideTexts: block.slideTexts, textX: block.textX, textY: block.textY, textWidth: block.textWidth, immersive: block.immersive, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
           },
         };
       });
@@ -795,10 +795,7 @@ export default function HostPage() {
               </details>
             </>}
             {block.type === "poll" && <PollEditor title={block.title} options={block.pollOptions ?? ["", ""]} disabled={saving} onChange={change => updateBlock(block.id, change)} />}
-            {block.type === "slide" && <>
-              <label className="block font-medium">{tr("Slide title")}<input disabled={saving} value={block.title} onChange={e => updateBlock(block.id, { title: e.target.value })} className="mt-2 w-full rounded-lg border p-3" /></label>
-              <label className="block font-medium">{tr("Slide text")}<textarea disabled={saving} value={block.body} onChange={e => updateBlock(block.id, { body: e.target.value })} rows={5} className="mt-2 w-full rounded-lg border p-3" /></label>
-            </>}
+            {block.type === "slide" && <SlideTextEditor value={block} onChange={change => updateBlock(block.id, change)} disabled={saving} />}
             {block.type === "text" && <>
               <label className="block font-medium">{tr("Section title (optional)")}<input disabled={saving} value={block.title} onChange={e => updateBlock(block.id, { title: e.target.value })} className="mt-2 w-full rounded-lg border p-3" /></label>
               <label className="block font-medium">{tr("Text / Bible passage")}<textarea disabled={saving} value={block.body} onChange={e => updateBlock(block.id, { body: e.target.value })} rows={5} className="mt-2 w-full rounded-lg border p-3" /></label>

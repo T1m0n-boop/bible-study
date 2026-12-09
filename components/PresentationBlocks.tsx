@@ -1,6 +1,6 @@
 "use client";
 import { useId, useRef, useState } from "react";
-import type { PointerEvent as ReactPointerEvent } from "react";
+import type { PointerEvent as ReactPointerEvent, CSSProperties } from "react";
 import { supabase } from "../lib/supabase";
 import { useEditorTranslation } from "./EditorTranslation";
 import { useLanguage } from "./LanguageProvider";
@@ -13,6 +13,8 @@ export type PresentationStyle = {
   bold?: boolean;
   italic?: boolean;
   backgroundImage?: string;
+  backgroundFit?: "cover" | "contain" | "repeat" | "blur";
+  slideTexts?: SlideTextSection[];
   backgroundOverlay?: number;
   imageX?: number;
   imageY?: number;
@@ -45,6 +47,92 @@ export function getPresentationFontSizes(size: PresentationStyle["fontSize"], co
 }
 const backgrounds = ["#0f172a", "#1e3a8a", "#14532d", "#581c87", "#7c2d12", "#0e7490", "#be123c", "#854d0e", "#ffffff", "#f8fafc", "#e2e8f0", "#000000"];
 const colors = ["#ffffff", "#0f172a", "#fef08a", "#bfdbfe", "#fbcfe8", "#000000", "#86efac", "#fdba74", "#c4b5fd"];
+export type SlideTextSection = {
+  id: string;
+  text: string;
+  bold?: boolean;
+  italic?: boolean;
+  underline?: boolean;
+  fontSize?: "normal" | "large" | "extra-large";
+  textColor?: string;
+  textAlign?: "left" | "center" | "right";
+};
+
+// Older slides keep their original title/body until a text section is edited.
+export function getSlideTexts(value: PresentationContent): SlideTextSection[] {
+  if (Array.isArray(value.slideTexts)) return value.slideTexts;
+  return [
+    { id: "legacy-title", text: value.title ?? "", bold: value.bold ?? true, italic: value.italic ?? false, fontSize: value.fontSize ?? "large" },
+    { id: "legacy-body", text: value.body ?? "", bold: value.bold ?? false, italic: value.italic ?? false, fontSize: value.fontSize ?? "normal" },
+  ];
+}
+
+function backgroundImageStyle(value: PresentationContent, image: string): CSSProperties {
+  const fit = value.backgroundFit ?? "cover";
+  const zoom = Math.max(50, Math.min(300, value.imageZoom ?? 100));
+  return {
+    backgroundImage: `url("${image.replaceAll('"', '%22')}")`,
+    backgroundPosition: `${value.imageX ?? 50}% ${value.imageY ?? 50}%`,
+    backgroundSize: fit === "repeat" ? `${Math.max(20, zoom / 2)}% auto` : fit === "contain" || fit === "blur" ? (zoom === 100 ? "contain" : `${zoom}% auto`) : (zoom === 100 ? "cover" : `${zoom}% auto`),
+    backgroundRepeat: fit === "repeat" ? "repeat" : "no-repeat",
+  };
+}
+
+export function SlideTextEditor({ value, onChange, disabled = false }: {
+  value: PresentationContent;
+  onChange: (change: Partial<PresentationContent>) => void;
+  disabled?: boolean;
+}) {
+  const { language } = useLanguage();
+  const ro = language === "ro";
+  const sections = getSlideTexts(value);
+  function update(next: SlideTextSection[]) { onChange({ slideTexts: next }); }
+  function modify(index: number, patch: Partial<SlideTextSection>) {
+    update(sections.map((s, i) => i === index ? { ...s, ...patch } : s));
+  }
+  return <section className="space-y-3">
+    {sections.map((section, index) => <div key={section.id} className="space-y-3 rounded-xl border border-slate-200 bg-white p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="font-semibold text-slate-800">{ro ? `Text slide ${index + 1}` : `Slide text ${index + 1}`}</p>
+        <div className="flex gap-2">
+          <button type="button" title={ro ? "Mută în sus" : "Move up"} disabled={disabled || index === 0} onClick={() => { const next = [...sections]; [next[index - 1], next[index]] = [next[index], next[index - 1]]; update(next); }} className="rounded border px-3 py-1 disabled:opacity-40">↑</button>
+          <button type="button" title={ro ? "Mută în jos" : "Move down"} disabled={disabled || index === sections.length - 1} onClick={() => { const next = [...sections]; [next[index + 1], next[index]] = [next[index], next[index + 1]]; update(next); }} className="rounded border px-3 py-1 disabled:opacity-40">↓</button>
+          <button type="button" disabled={disabled} onClick={() => update(sections.filter((_, i) => i !== index))} className="rounded border border-red-200 px-3 py-1 text-red-700 disabled:opacity-40">{ro ? "Șterge" : "Remove"}</button>
+        </div>
+      </div>
+      <textarea rows={index === 0 ? 4 : 2} disabled={disabled} aria-label={ro ? `Text slide ${index + 1}` : `Slide text ${index + 1}`} value={section.text} onChange={event => modify(index, { text: event.target.value })} className="w-full rounded-lg border border-slate-300 p-3 text-slate-900" />
+      <div className="flex flex-wrap items-center gap-3 text-sm">
+        <label className="flex items-center gap-1"><input type="checkbox" disabled={disabled} checked={!!section.bold} onChange={e => modify(index, { bold: e.target.checked })}/><strong>B</strong></label>
+        <label className="flex items-center gap-1"><input type="checkbox" disabled={disabled} checked={!!section.italic} onChange={e => modify(index, { italic: e.target.checked })}/><em>I</em></label>
+        <label className="flex items-center gap-1"><input type="checkbox" disabled={disabled} checked={!!section.underline} onChange={e => modify(index, { underline: e.target.checked })}/><u>U</u></label>
+        <label className="flex items-center gap-1">{ro ? "Mărime" : "Size"}
+          <select disabled={disabled} value={section.fontSize ?? "normal"} onChange={e => modify(index, { fontSize: e.target.value as SlideTextSection["fontSize"] })} className="rounded border bg-white p-2">
+            <option value="normal">{ro ? "Normal" : "Normal"}</option><option value="large">{ro ? "Mare" : "Large"}</option><option value="extra-large">{ro ? "Foarte mare" : "Extra large"}</option>
+          </select>
+        </label>
+        <label className="flex items-center gap-1">{ro ? "Aliniere" : "Align"}
+          <select disabled={disabled} value={section.textAlign ?? value.textAlign ?? "center"} onChange={e => modify(index, { textAlign: e.target.value as SlideTextSection["textAlign"] })} className="rounded border bg-white p-2">
+            <option value="left">{ro ? "Stânga" : "Left"}</option><option value="center">{ro ? "Centru" : "Center"}</option><option value="right">{ro ? "Dreapta" : "Right"}</option>
+          </select>
+        </label>
+      </div>
+      <details className="rounded-lg border border-slate-200 bg-slate-50 p-2">
+        <summary className="cursor-pointer text-sm font-medium">{ro ? "Culoarea textului (opțional)" : "Text color (optional)"}</summary>
+        <div className="mt-3 flex flex-wrap gap-2">
+          {colors.map(color => <button type="button" disabled={disabled} key={color} title={color} aria-label={color} onClick={() => modify(index, { textColor: color })} className="h-8 w-8 rounded border-2 border-slate-400 disabled:opacity-40" style={{ backgroundColor: color, outline: section.textColor === color ? "2px solid #6366f1" : undefined }}/>) }
+        </div>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <label className="text-sm">{ro ? "Culoare personalizată" : "Custom color"}<input type="color" disabled={disabled} value={/^#[0-9a-f]{6}$/i.test(section.textColor ?? "") ? section.textColor : (value.textColor ?? "#ffffff")} onChange={e => modify(index, { textColor: e.target.value })} className="ml-2 h-9 align-middle" /></label>
+          <button type="button" disabled={disabled} onClick={() => modify(index, { textColor: undefined })} className="rounded border px-3 py-2 text-sm">{ro ? "Culoare implicită" : "Use default color"}</button>
+        </div>
+      </details>
+    </div>)}
+    <button type="button" disabled={disabled} onClick={() => update([...sections, { id: crypto.randomUUID(), text: "", fontSize: "normal", textAlign: "center" }])} className="rounded-lg border border-indigo-600 bg-white px-4 py-3 font-semibold text-indigo-700 disabled:opacity-40">
+      + {ro ? "Adaugă text pe slide" : "Add slide text"}
+    </button>
+  </section>;
+}
+
 export function PresentationPreview({ content, type = "slide", compact = false }: { content: PresentationContent; type?: "slide" | "text" | "image"; compact?: boolean }) {
   const tr = useEditorTranslation();
   const background = content.background || "#0f172a";
@@ -53,17 +141,19 @@ export function PresentationPreview({ content, type = "slide", compact = false }
   const align = content.textAlign || "center";
   const sizes = getPresentationFontSizes(content.fontSize, compact);
   const customText = content.textX !== undefined || content.textY !== undefined || content.textWidth !== undefined;
-  const imagePosition = `${content.imageX ?? 50}% ${content.imageY ?? 50}%`;
-  const imageSize = content.imageZoom && content.imageZoom !== 100 ? `${content.imageZoom}% auto` : "cover";
+  const imageStyle = safeBackgroundImage ? backgroundImageStyle(content, safeBackgroundImage) : {};
   return <div className={`relative isolate flex w-full flex-col justify-center overflow-hidden rounded-xl ${compact ? "min-h-64 p-6" : "min-h-[75dvh] p-6 sm:p-12"}`}
     style={{ backgroundColor: background, color: textColor, textAlign: align }}>
-    {safeBackgroundImage && <div aria-hidden="true" className="absolute inset-0 -z-20 bg-cover bg-center" style={{ backgroundImage: `url("${safeBackgroundImage.replaceAll('"', "%22")}")`, backgroundPosition: imagePosition, backgroundSize: imageSize }} />}
+    {safeBackgroundImage && content.backgroundFit === "blur" && <div aria-hidden="true" className="absolute -inset-4 -z-30" style={{ ...imageStyle, backgroundSize: "cover", filter: "blur(18px)" }} />}
+    {safeBackgroundImage && <div aria-hidden="true" className="absolute inset-0 -z-20" style={imageStyle} />}
     {safeBackgroundImage && <div aria-hidden="true" className="absolute inset-0 -z-10" style={{ backgroundColor: `rgba(0,0,0,${(content.backgroundOverlay ?? 35) / 100})` }} />}
     <div className={customText ? "absolute z-10" : "relative mx-auto w-full max-w-6xl"}
       style={customText ? { left: `${content.textX ?? 10}%`, top: `${content.textY ?? 25}%`, width: `${content.textWidth ?? 80}%`, maxHeight: "92%", overflow: "auto" } : undefined}>
-      {content.title && <h2 className="mb-6 break-words leading-tight" style={{ fontSize: sizes.title, fontWeight: content.bold ? 800 : 700, fontStyle: content.italic ? "italic" : "normal" }}>{content.title}</h2>}
+      {type === "slide" && Array.isArray(content.slideTexts)
+        ? <div className="space-y-4 sm:space-y-6">{content.slideTexts.filter(section => section.text).map(section => <p key={section.id} className="whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: getPresentationFontSizes(section.fontSize ?? "normal", compact).body, fontWeight: section.bold ? 700 : 400, fontStyle: section.italic ? "italic" : "normal", textDecoration: section.underline ? "underline" : "none", color: section.textColor || textColor, textAlign: section.textAlign || align }}>{section.text}</p>)}</div>
+        : content.title && <h2 className="mb-6 break-words leading-tight" style={{ fontSize: sizes.title, fontWeight: content.bold ? 800 : 700, fontStyle: content.italic ? "italic" : "normal" }}>{content.title}</h2>}
       {type === "image" && content.imageUrl && <img src={content.imageUrl} alt={content.title || tr("Study illustration")} className={`mx-auto w-auto max-w-full rounded-lg object-contain ${compact ? "max-h-52" : "max-h-[65dvh]"}`} />}
-      {content.body && <p className="whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: sizes.body, fontWeight: content.bold ? 700 : 400, fontStyle: content.italic ? "italic" : "normal" }}>{content.body}</p>}
+      {!(type === "slide" && Array.isArray(content.slideTexts)) && content.body && <p className="whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: sizes.body, fontWeight: content.bold ? 700 : 400, fontStyle: content.italic ? "italic" : "normal" }}>{content.body}</p>}
     </div>
   </div>;
 }
@@ -97,15 +187,15 @@ export function SlideCanvasEditor({ value, onChange, disabled = false }: {
     <h4 className="text-sm font-semibold text-slate-800">Drag the text box or drag the background to reposition / Mută textul sau fundalul</h4>
     <div data-slide-canvas className="relative aspect-video touch-none overflow-hidden rounded-lg border border-slate-300"
       style={{ backgroundColor: value.background ?? "#0f172a" }}>
+      {bg && value.backgroundFit === "blur" && <div className="pointer-events-none absolute -inset-4" style={{ ...backgroundImageStyle(value, bg), backgroundSize: "cover", filter: "blur(18px)" }} />}
       {bg && <div className="absolute inset-0 cursor-move touch-none" role="img" aria-label="Drag background image"
         onPointerDown={event => start(event, "image")} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
-        style={{ backgroundImage: `url("${bg.replaceAll('"', '%22')}")`, backgroundPosition: `${value.imageX ?? 50}% ${value.imageY ?? 50}%`, backgroundSize: value.imageZoom && value.imageZoom !== 100 ? `${value.imageZoom}% auto` : "cover" }} />}
+        style={backgroundImageStyle(value, bg)} />}
       {bg && <div className="pointer-events-none absolute inset-0" style={{ backgroundColor: `rgba(0,0,0,${(value.backgroundOverlay ?? 35) / 100})` }} />}
       <div className="absolute cursor-move touch-none rounded border-2 border-dashed border-yellow-300/90 bg-black/10 p-2 text-sm sm:text-base"
         onPointerDown={event => start(event, "text")} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
         style={{ left: `${tx}%`, top: `${ty}%`, width: `${tw}%`, maxHeight: "80%", overflow: "hidden", textAlign: value.textAlign ?? "center", color: value.textColor ?? "white" }}>
-        <p className="font-bold">{value.title || "Title / Titlu"}</p>
-        <p className="whitespace-pre-wrap text-xs">{value.body || "Text"}</p>
+        {Array.isArray(value.slideTexts) ? value.slideTexts.map(item => <p key={item.id} className="whitespace-pre-wrap break-words text-xs" style={{ color: item.textColor || value.textColor || "white", fontWeight: item.bold ? 700 : 400, fontStyle: item.italic ? "italic" : "normal", textDecoration: item.underline ? "underline" : "none", textAlign: item.textAlign || value.textAlign || "center" }}>{item.text}</p>) : <><p className="font-bold">{value.title || "Title / Titlu"}</p><p className="whitespace-pre-wrap text-xs">{value.body || "Text"}</p></>}
       </div>
     </div>
     <div className="grid gap-3 sm:grid-cols-2">
@@ -192,8 +282,8 @@ export function PresentationStyleEditor({ value, onChange, disabled = false, typ
         </select>
       </label>
     </div>
-    <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={!!value.bold} disabled={disabled} onChange={e => onChange({ bold: e.target.checked })} /> {tr("Bold text")}</label>
-    <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={!!value.italic} disabled={disabled} onChange={e => onChange({ italic: e.target.checked })} /> {tr("Italic text")}</label>
+    {type !== "slide" && <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={!!value.bold} disabled={disabled} onChange={e => onChange({ bold: e.target.checked })} /> {tr("Bold text")}</label>}
+    {type !== "slide" && <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={!!value.italic} disabled={disabled} onChange={e => onChange({ italic: e.target.checked })} /> {tr("Italic text")}</label>}
     <div><p className="mb-2 text-sm font-medium">{tr("Background")}</p><div className="flex flex-wrap gap-2">{backgrounds.map(c => <button key={c} type="button" disabled={disabled} title={c} aria-label={`${tr("Background")} ${c}`} aria-pressed={(value.background || "#0f172a") === c} onClick={() => onChange({ background: c })} className={`h-9 w-9 rounded-lg border-2 ${(value.background || "#0f172a") === c ? "ring-2 ring-indigo-500 ring-offset-2" : ""}`} style={{ backgroundColor: c }} />)}</div></div>
     <div><p className="mb-2 text-sm font-medium">{tr("Text color")}</p><div className="flex flex-wrap gap-2">{colors.map(c => <button key={c} type="button" disabled={disabled} title={c} aria-label={`${tr("Text color")} ${c}`} aria-pressed={(value.textColor || "#ffffff") === c} onClick={() => onChange({ textColor: c })} className={`h-9 w-9 rounded-lg border-2 ${(value.textColor || "#ffffff") === c ? "ring-2 ring-indigo-500 ring-offset-2" : ""}`} style={{ backgroundColor: c }} />)}</div></div>
     <div className="grid grid-cols-2 gap-3">
@@ -205,6 +295,14 @@ export function PresentationStyleEditor({ value, onChange, disabled = false, typ
       <label htmlFor={backgroundInputId} aria-disabled={disabled || uploadingBackground} className={`inline-flex cursor-pointer rounded-lg border border-indigo-600 bg-white px-4 py-2.5 text-sm font-semibold text-indigo-700 hover:bg-indigo-50 ${(disabled || uploadingBackground) ? "pointer-events-none opacity-50" : ""}`}>{tr("Choose file")}</label>
       <input id={backgroundInputId} type="file" accept="image/png,image/jpeg,image/webp" disabled={disabled || uploadingBackground} onChange={e => { const file = e.target.files?.[0]; e.currentTarget.value = ""; if(file) void uploadBackground(file); }} className="sr-only" />
       <input type="url" placeholder="https://..." value={value.backgroundImage || ""} disabled={disabled || uploadingBackground} onChange={e => onChange({ backgroundImage: e.target.value })} className="w-full rounded-lg border p-2 text-sm" aria-label={tr("Background image URL")} />
+      <label className="block text-sm font-medium">{isRomanian ? "Încadrarea imaginii" : "Background image fitting"}
+        <select disabled={disabled || !value.backgroundImage} value={value.backgroundFit ?? "cover"} onChange={e => onChange({ backgroundFit: e.target.value as PresentationStyle["backgroundFit"], imageZoom: 100 })} className="mt-1 w-full rounded border bg-white p-2">
+          <option value="cover">{isRomanian ? "Umple cadrul (decupare)" : "Cover (crop to fill)"}</option>
+          <option value="contain">{isRomanian ? "Imagine completă (fără repetare)" : "Contain (show entire image)"}</option>
+          <option value="repeat">{isRomanian ? "Repetă imaginea" : "Repeat / tile"}</option>
+          <option value="blur">{isRomanian ? "Imagine completă cu fundal estompat" : "Full image with blurred edges"}</option>
+        </select>
+      </label>
       {value.backgroundImage && <button type="button" disabled={disabled} onClick={() => onChange({ backgroundImage: "" })} className="rounded border px-3 py-2 text-sm">{tr("Remove background image")}</button>}
       {value.backgroundImage && <label className="block text-sm">{tr("Dark overlay")}: {value.backgroundOverlay ?? 35}% <input type="range" min="0" max="90" step="5" disabled={disabled} value={value.backgroundOverlay ?? 35} onChange={e => onChange({ backgroundOverlay: Number(e.target.value) })} className="mt-2 block w-full" /></label>}
       {uploadingBackground && <p className="text-sm">{tr("Uploading image...")}</p>}
