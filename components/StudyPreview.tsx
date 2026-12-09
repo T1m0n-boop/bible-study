@@ -6,9 +6,9 @@ import type { QuestionTableConfig } from "./QuestionTableBuilder";
 import type { SupplementItem } from "./QuestionSupplementBuilder";
 import { PresentationPreview, getPresentationFontSizes, type PresentationContent } from "./PresentationBlocks";
 
-export type PreviewQuestion = { id: string; text: string; leader_notes: string; table_config: QuestionTableConfig | null; supplements: SupplementItem[] };
+export type PreviewQuestion = { id: string; text: string; leader_notes: string; table_config: QuestionTableConfig | null; supplements: SupplementItem[]; choiceMode?: "text" | "single" | "multiple"; choiceOptions?: string[]; correctAnswers?: number[] };
 export type PreviewBlock = { id: string; type: "question" | "slide" | "text" | "image" | "poll"; title: string; body: string; imageUrl: string } & PresentationContent;
-export type PreviewDraft = { title: string; passage: string; description: string; leader_notes: string; questions: PreviewQuestion[]; blocks: PreviewBlock[] };
+export type PreviewDraft = { title: string; passage: string; description: string; leader_notes: string; introSlide?: PresentationContent | null; questions: PreviewQuestion[]; blocks: PreviewBlock[] };
 
 // Read-only preview uses the live editor state; no save or database request is needed.
 export default function StudyPreview({ draft, onClose }: { draft: PreviewDraft; onClose: () => void }) {
@@ -65,6 +65,11 @@ export default function StudyPreview({ draft, onClose }: { draft: PreviewDraft; 
           {draft.description && <p className="mt-4 whitespace-pre-wrap text-slate-700">{draft.description}</p>}
           {showLeaderNotes && draft.leader_notes && <aside className="mt-5 rounded-lg border border-amber-200 bg-amber-50 p-4"><strong className="text-amber-900">{tr("General leader notes")}</strong><p className="mt-2 whitespace-pre-wrap">{draft.leader_notes}</p></aside>}
         </section>
+        {draft.introSlide && <section className="overflow-hidden rounded-xl border bg-white p-3">
+          <h3 className="mb-2 text-sm font-semibold text-slate-700">{tr("Introduction")}</h3>
+          <PresentationPreview type="slide" compact content={{ ...draft.introSlide, title: draft.title,
+            body: [draft.introSlide.showPassage === false ? "" : draft.passage, draft.introSlide.showDescription === false ? "" : draft.description].filter(Boolean).join("\n") }} />
+        </section>}
         {draft.blocks.map((block, index) => {
           const question = block.type === "question" ? draft.questions.find(q => q.id === block.id) : undefined;
           if (block.type === "question") questionNumber++;
@@ -80,6 +85,9 @@ export default function StudyPreview({ draft, onClose }: { draft: PreviewDraft; 
             <div className="p-6" style={block.type !== "question" ? { backgroundColor: safeBackground, color: safeTextColor, textAlign } : undefined}>
               {block.type === "question" && <>
                 <h3 className="text-xl font-semibold whitespace-pre-wrap">{currentQuestionNumber}. {formatText(question?.text ?? "")}</h3>
+                {question && question.choiceMode && question.choiceMode !== "text" && <div className="mt-4 space-y-2">
+                  {(question.choiceOptions ?? []).map((option, i) => <p key={i} className="rounded-lg border bg-slate-50 p-3 text-sm">{String.fromCharCode(65+i)}. {option} {showLeaderNotes && question.correctAnswers?.includes(i) ? "✓" : ""}</p>)}
+                </div>}
                 {question && renderTable(question.table_config)}
                 {question && question.supplements.length > 0 && <div className="mt-5 space-y-3"><h4 className="font-semibold">{tr("Supplementary materials")}</h4>
                   {question.supplements.map((item, i) => <div key={item.localId || item.id || i} className="rounded-lg border p-3">

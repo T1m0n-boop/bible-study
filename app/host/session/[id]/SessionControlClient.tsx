@@ -1,5 +1,7 @@
 "use client";
 
+import LeaderMCResults from "../../../../components/LeaderMCResults";
+
 import { useCallback, useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
@@ -56,6 +58,7 @@ export default function SessionControlClient() {
   const [blocks, setBlocks] = useState<ContentBlock[]>([]);
   const [skippedPositions, setSkippedPositions] = useState<number[]>([]);
   const [notesOpen, setNotesOpen] = useState(false);
+  const [presenterMode, setPresenterMode] = useState(false);
   const [participants, setParticipants] = useState<ParticipantStatus[]>([]);
   const [supplements, setSupplements] = useState<SupplementItem[]>([]);
   const [supplementError, setSupplementError] = useState("");
@@ -323,12 +326,69 @@ export default function SessionControlClient() {
   const total = questions.length;
   const activeQuestion = questions.find(q => q.question_number === current);
   const online = participants.filter(p => p.is_online);
+  const offline = participants.filter(p => !p.is_online);
+  const progressPercent = blocks.length ? Math.round(Math.min(blockPosition, blocks.length) / blocks.length * 100) : 0;
+  const remainingBlocks = Math.max(0, blocks.length - blockPosition);
+  const skippedCount = skippedPositions.filter(position => position >= 0 && position < blocks.length).length;
+
   const ready = session.status === "live" && activeIsQuestion && current > 0
     ? online.filter(p => p.is_ready).length : 0;
   const allReady = online.length > 0 && ready === online.length;
 
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900">
+      {presenterMode && (
+        <section role="dialog" aria-modal="true" aria-label={language === "ro" ? "Mod prezentator" : "Presenter view"}
+          className="fixed inset-0 z-50 overflow-y-auto bg-slate-950 p-3 text-white sm:p-6">
+          <div className="mx-auto max-w-6xl space-y-4">
+            <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-900 p-4">
+              <div className="min-w-0">
+                <h2 className="text-xl font-bold">{study.title}</h2>
+                <p className="mt-1 text-sm text-slate-300">{session.session_name || study.title} · {language === "ro" ? "Cod" : "Code"}: {session.join_code} · {blockPosition}/{blocks.length}</p>
+                <div className="mt-3 h-2 max-w-md overflow-hidden rounded-full bg-slate-700" role="progressbar" aria-label={language === "ro" ? "Progresul prezentării" : "Presentation progress"} aria-valuenow={blockPosition} aria-valuemin={0} aria-valuemax={Math.max(1, blocks.length)}>
+                  <div className="h-full rounded-full bg-indigo-400 transition-all" style={{ width: `${progressPercent}%` }} />
+                </div>
+                <p className="mt-1 text-xs text-slate-300">{progressPercent}% · {remainingBlocks} {language === "ro" ? "blocuri rămase" : "blocks remaining"}{skippedCount > 0 ? ` · ${skippedCount} ${language === "ro" ? "sărite" : "skipped"}` : ""}</p>
+              </div>
+              <button type="button" onClick={() => setPresenterMode(false)} autoFocus className="min-h-11 rounded-lg border border-slate-400 px-4 py-2 font-semibold hover:bg-slate-800">
+                ✕ {language === "ro" ? "Ieșire din modul prezentator" : "Exit presenter view"}
+              </button>
+            </header>
+            <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(260px,2fr)]">
+              <div className="min-w-0 rounded-xl bg-white p-4 text-slate-900 sm:p-6">
+                <p className="mb-3 text-sm font-bold text-indigo-700">{activeBlock ? blockLabel(activeBlock) : (language === "ro" ? "Înainte de primul bloc" : "Before the first block")}</p>
+                {activeBlock ? (activeIsQuestion ? (
+                  <div className="whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
+                ) : (
+                  <PresentationPreview content={activeBlock.content ?? {}} type={activeBlock.block_type === "poll" || activeBlock.block_type === "question" ? "slide" : activeBlock.block_type} compact />
+                )) : <p>{language === "ro" ? "Începe prezentarea pentru a afișa primul bloc." : "Start presenting to show the first block."}</p>}
+                <div className="mt-5 flex flex-wrap gap-2 border-t border-slate-200 pt-4">
+                  {session.status === "waiting" && <button type="button" disabled={saving} onClick={() => void updateSession({ status: "live" })} className="min-h-11 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white disabled:opacity-40">{language === "ro" ? "Începe studiul" : "Start study"}</button>}
+                  {session.status === "live" && <>
+                    <button type="button" disabled={saving || blockPosition === 0} onClick={() => void navigateBlock(-1)} className="min-h-11 rounded-lg border border-indigo-400 px-4 py-2 font-semibold text-indigo-800 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>
+                    <button type="button" disabled={saving || blockPosition >= blocks.length} onClick={() => void navigateBlock(1)} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 font-semibold text-white disabled:opacity-40">{language === "ro" ? "Următorul" : "Next"} →</button>
+                  </>}
+                </div>
+              </div>
+              <aside className="min-w-0 space-y-4">
+                <div className="rounded-xl bg-slate-900 p-5">
+                  <h3 className="mb-3 text-lg font-bold">{language === "ro" ? "Notițe private pentru leader" : "Private leader notes"}</h3>
+                  {study.leader_notes?.trim() && <div className="mb-4 border-b border-slate-700 pb-4"><p className="mb-1 text-xs font-semibold uppercase text-slate-400">{language === "ro" ? "Generale" : "General"}</p><p className="whitespace-pre-wrap break-words text-sm">{study.leader_notes}</p></div>}
+                  <p className="whitespace-pre-wrap break-words text-sm text-slate-200">{activeBlock?.block_type === "question"
+                    ? questions.find(q => q.id === activeBlock.question_id)?.leader_notes || (language === "ro" ? "Nu există notițe pentru această întrebare." : "No notes for this question.")
+                    : activeBlock?.content?.leaderNotes || (language === "ro" ? "Nu există notițe pentru acest bloc." : "No notes for this block.")}</p>
+                </div>
+                <div className="rounded-xl bg-slate-900 p-5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">{language === "ro" ? "Urmează" : "Up next"}</h3>
+                  <p className="mt-2 break-words font-semibold">{upcomingBlock ? blockLabel(upcomingBlock) : (language === "ro" ? "Sfârșitul studiului" : "End of study")}</p>
+                  {upcomingBlock && <p className="mt-1 break-words text-sm text-slate-300">{upcomingBlock.block_type === "question" ? questions.find(q => q.id === upcomingBlock.question_id)?.question_text : (upcomingBlock.content?.title || upcomingBlock.content?.body || "")}</p>}
+                </div>
+                <p className="text-xs text-slate-300">{language === "ro" ? "Revino la panoul principal pentru sondaje, răspunsuri și comenzi avansate. Notițele rămân private." : "Exit presenter view to manage polls, responses and advanced controls. Notes remain private."}</p>
+              </aside>
+            </div>
+          </div>
+        </section>
+      )}
       <div className="mx-auto max-w-3xl px-4 py-8 sm:px-6 sm:py-10">
         <Link href="/host/dashboard" className="font-medium text-indigo-700 hover:underline">
           ← Back to Dashboard
@@ -340,12 +400,26 @@ export default function SessionControlClient() {
         </p>
 
         <div className="mt-5 flex flex-wrap items-center gap-3">
+          <button type="button" onClick={() => setPresenterMode(true)} className="min-h-11 rounded-lg bg-indigo-700 px-5 py-3 font-semibold text-white hover:bg-indigo-800">
+            {language === "ro" ? "Mod prezentator" : "Presenter view"}
+          </button>
           <Link href={`/host/session/${session.id}/projector`} target="_blank" rel="noopener noreferrer"
             className="inline-flex items-center rounded-lg bg-slate-900 px-5 py-3 font-semibold text-white hover:bg-slate-800">
             {language === "ro" ? "Deschide proiectorul ↗" : "Open Projector ↗"}
           </Link>
           <span className="text-sm text-slate-500">{language === "ro" ? "Se deschide într-o filă nouă, pentru al doilea ecran." : "Opens in a new tab for your second screen."}</span>
         </div>
+
+        <section className="mt-6 rounded-xl border border-indigo-200 bg-white p-4 shadow-sm" aria-label={language === "ro" ? "Progresul prezentării" : "Presentation progress"}>
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
+            <strong>{language === "ro" ? "Progresul prezentării" : "Presentation progress"}</strong>
+            <span className="text-slate-700">{blockPosition} / {blocks.length} · {progressPercent}%</span>
+          </div>
+          <div className="mt-2 h-3 overflow-hidden rounded-full bg-indigo-100" role="progressbar" aria-valuenow={blockPosition} aria-valuemin={0} aria-valuemax={Math.max(1, blocks.length)}>
+            <div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${progressPercent}%` }} />
+          </div>
+          <p className="mt-2 text-xs text-slate-600">{remainingBlocks} {language === "ro" ? "blocuri rămase" : "blocks remaining"}{skippedCount > 0 ? ` · ${skippedCount} ${language === "ro" ? "blocuri sărite" : "skipped blocks"}` : ""}</p>
+        </section>
 
         <section className="mt-8 rounded-2xl border border-indigo-200 bg-white p-5 shadow-sm sm:p-6" aria-label="Private leader notes">
           <button
@@ -390,6 +464,8 @@ export default function SessionControlClient() {
           )}
         </section>
 
+        {activeBlock?.block_type === "question" && activeBlock.question_id && Array.isArray(activeBlock.content?.choiceOptions) && activeBlock.content.choiceOptions.length > 0 &&
+          <LeaderMCResults sessionId={session.id} questionId={activeBlock.question_id} options={activeBlock.content.choiceOptions} ro={language === "ro"} />}
         <section className="mt-8 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm sm:p-6">
           <p className="text-sm text-slate-500">{t("hostSession.joiningCode")}</p>
           <p className="mt-1 text-3xl font-bold tracking-widest text-indigo-700">{session.join_code}</p>
@@ -548,7 +624,7 @@ export default function SessionControlClient() {
             <div>
               <h2 className="text-xl font-bold">{t("hostSession.participants")}</h2>
               <p className="mt-1 text-sm text-slate-500">
-                {t("hostSession.online")} <strong>{online.length}</strong> · {t("hostSession.joined")} <strong>{participants.length}</strong>
+                <span className="font-semibold text-emerald-700">● {t("hostSession.online")} {online.length}</span> · <span className="font-semibold text-amber-700">○ {language === "ro" ? "Deconectați" : "Disconnected"} {offline.length}</span> · {t("hostSession.joined")} <strong>{participants.length}</strong>
               </p>
             </div>
             <button type="button" onClick={() => void loadParticipants()}
@@ -590,6 +666,8 @@ export default function SessionControlClient() {
                     <p className="break-words font-medium">{participant.display_name}</p>
                     <p className={`text-xs ${participant.is_online ? "text-emerald-700" : "text-slate-500"}`}>
                       {participant.is_online ? t("hostSession.onlineLabel") : t("hostSession.offlineLabel")}
+                      {!participant.is_online && participant.last_seen_at && !Number.isNaN(Date.parse(participant.last_seen_at)) &&
+                        <span className="ml-2 text-slate-500">· {language === "ro" ? "Ultima activitate" : "Last seen"}: {new Date(participant.last_seen_at).toLocaleTimeString(language === "ro" ? "ro-RO" : "en-GB", { hour: "2-digit", minute: "2-digit" })}</span>}
                     </p>
                   </div>
                   {session.status === "live" && activeIsQuestion && current > 0 && (

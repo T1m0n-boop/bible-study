@@ -76,6 +76,10 @@ function ParticipantStudyContent() {
   const code = params.code.toUpperCase();
   const [session, setSession] = useState<ParticipantSession | null>(null);
   const [presentedBlocks, setPresentedBlocks] = useState<PresentedBlock[]>([]);
+  const [welcomeSlide, setWelcomeSlide] = useState<PresentationContent | null>(null);
+  const [revealedMCAnswers, setRevealedMCAnswers] = useState<Record<string, number[]>>({});
+  const [closedImmersiveId, setClosedImmersiveId] = useState("");
+
   const [currentBlock, setCurrentBlock] = useState(0);
   const [contentError, setContentError] = useState("");
   const [participantName, setParticipantName] = useState("Guest");
@@ -101,6 +105,7 @@ function ParticipantStudyContent() {
   const userRef = useRef<User | null>(null);
   const notesReadyRef = useRef(false);
   const saveInProgressRef = useRef(false);
+  const attendanceConfirmedRef = useRef("");
   const [selectedPosition, setSelectedPosition] = useState<number | null>(null);
   const [followingLeader, setFollowingLeader] = useState(true);
   const [leaderMovedWhileBrowsing, setLeaderMovedWhileBrowsing] = useState(false);
@@ -151,6 +156,8 @@ function ParticipantStudyContent() {
     const currentUser = userRef.current;
     const currentSession = sessionRef.current;
     if (!currentUser || !currentSession || !notesReadyRef.current) return false;
+    // Never submit cloud notes before the database confirms this account's attendance.
+    if (attendanceConfirmedRef.current !== `${currentSession.session_id}:${currentUser.id}`) return false;
 
     const noteSnapshot = { ...pendingRef.current };
     const tableSnapshot = { ...pendingTablesRef.current };
@@ -283,6 +290,9 @@ function ParticipantStudyContent() {
         setPresentedBlocks((contentData?.blocks ?? []) as PresentedBlock[]);
         setCurrentBlock(contentData?.current_block ?? 0);
       }
+      // This RPC returns only public-facing presentation fields, never leader notes.
+      const { data: welcomeData, error: welcomeError } = await supabase.rpc("get_session_welcome", { p_join_code: code });
+      if (!welcomeError && active) setWelcomeSlide(welcomeData as PresentationContent | null);
       const result = data as ParticipantSession;
       sessionRef.current = result;
       setSession(result);
@@ -327,17 +337,48 @@ function ParticipantStudyContent() {
     return () => { active = false; };
   }, [session?.session_id, session?.status === "ended", code]);
 
-  // Record attendance only for a signed-in user who has a verified session token.
-  // This enables study questions even if the participant never wrote notes.
+  // Attendance is required for cloud note writes. Check the existing attendance
+  // record first (important when revisiting an ended session), otherwise register
+  // it using the verified participant token. Retry without discarding local drafts.
   useEffect(() => {
-    if (!user || !participantIdentity || session?.status === "waiting") return;
-    if (participantIdentity.sessionId !== session?.session_id) return;
-    void supabase.rpc("record_my_study_attendance", {
-      p_session_id: participantIdentity.sessionId,
-      p_participant_id: participantIdentity.participantId,
-      p_token: participantIdentity.token,
-    });
-  }, [user?.id, participantIdentity, session?.session_id, session?.status]);
+    const sessionId = session?.session_id;
+    const userId = user?.id;
+    const key = sessionId && userId ? `${sessionId}:${userId}` : "";
+    if (attendanceConfirmedRef.current !== key) attendanceConfirmedRef.current = "";
+    if (!sessionId || !userId || session?.status === "waiting") return;
+    let active = true;
+    let timeout: ReturnType<typeof setTimeout> | null = null;
+    let attempts = 0;
+
+    async function confirmAttendance() {
+      if (!active || !navigator.onLine) {
+        if (active) timeout = setTimeout(() => { void confirmAttendance(); }, 10000);
+        return;
+      }
+      const validIdentity = participantIdentity?.sessionId === sessionId ? participantIdentity : null;
+      const { data, error: attendanceError } = await supabase.rpc("ensure_my_study_attendance", {
+        p_session_id: sessionId,
+        p_participant_id: validIdentity?.participantId ?? null,
+        p_token: validIdentity?.token ?? null,
+      });
+      if (!active) return;
+      if (!attendanceError && data === true) {
+        attendanceConfirmedRef.current = key;
+        // Retry any edits that were queued while attendance was being confirmed.
+        void flushNotes();
+        return;
+      }
+      attempts += 1;
+      // A token may not be registered yet. Periodic retries also cover transient errors.
+      timeout = setTimeout(() => { void confirmAttendance(); }, Math.min(30000, 3000 * attempts));
+    }
+
+    void confirmAttendance();
+    return () => {
+      active = false;
+      if (timeout) clearTimeout(timeout);
+    };
+  }, [user?.id, session?.session_id, session?.status, participantIdentity?.participantId, participantIdentity?.token, flushNotes]);
 
   // Heartbeats let the leader see who is currently online.
   useEffect(() => {
@@ -393,8 +434,25 @@ function ParticipantStudyContent() {
     ? leaderPosition : (availableBlocks.some(block => block.position === selectedPosition)
       ? selectedPosition : leaderPosition ?? availableBlocks.at(-1)?.position ?? null);
   const activeIndex = availableBlocks.findIndex(block => block.position === activePosition);
+  const activeImmersive = availableBlocks.find(block => block.position === activePosition && block.type === "slide" && block.content?.immersive === true);
+  const immersiveOpen = !!activeImmersive && closedImmersiveId !== activeImmersive.id;
+  useEffect(() => { setClosedImmersiveId(""); }, [activePosition]);
+
   const visibleBlocks = viewMode === "focused"
     ? availableBlocks.filter(block => block.position === activePosition) : availableBlocks;
+  const selectedMC = availableBlocks.find(block => block.position === activePosition && block.type === "question" && block.content?.choiceMode !== "text" && (block.content?.choiceOptions?.length ?? 0) > 0);
+  useEffect(() => {
+    if (!selectedMC?.question_id) return;
+    let mounted = true;
+    async function checkReveal() {
+      const { data } = await supabase.rpc("get_session_mc_answer_key", { p_join_code: code, p_question_id: selectedMC!.question_id });
+      if (mounted && Array.isArray(data)) setRevealedMCAnswers(old => ({ ...old, [selectedMC!.question_id!]: data.filter((x):x is number => typeof x === "number") }));
+      if (mounted && data === null) setRevealedMCAnswers(old => { const changed={...old}; delete changed[selectedMC!.question_id!]; return changed; });
+    }
+    void checkReveal();
+    const timer = setInterval(() => void checkReveal(), 3500);
+    return () => { mounted=false; clearInterval(timer); };
+  }, [code, selectedMC?.question_id]);
   const blockShortcuts = (() => {
     let question = 0;
     let other = 0;
@@ -604,7 +662,7 @@ function ParticipantStudyContent() {
     saveTimer.current = setTimeout(() => void flushNotes(), 800);
   }
 
-  function updateTableAnswer(questionId: string, rowIndex: number, value: string) {
+  function updateTableAnswer(questionId: string, rowIndex: number | string, value: string) {
     const currentSession = sessionRef.current;
     if (!currentSession || !notesReadyRef.current) return;
     const updated = { ...tableAnswersRef.current, [questionId]: { ...(tableAnswersRef.current[questionId] ?? {}), [String(rowIndex)]: value } };
@@ -749,6 +807,10 @@ function ParticipantStudyContent() {
             }} className="mt-3 min-h-11 rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700">{t("live.retry")}</button>}
           </div>
         </div>
+        {session.status === "waiting" && welcomeSlide && <section className="mt-5 rounded-xl border border-indigo-200 bg-white p-2 shadow-sm" aria-label={language === "ro" ? "Slide de bun venit" : "Welcome slide"}>
+          <PresentationPreview type="slide" compact content={{ ...welcomeSlide, title: session.study_title,
+            body: [welcomeSlide.showPassage === false ? "" : session.passage, welcomeSlide.showDescription === false ? "" : session.description].filter(Boolean).join("\n") }} />
+        </section>}
         {presenceError && session.status !== "ended" && (
           <p role="alert" className="mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
             {t("live.presence")}: {presenceError}
@@ -784,6 +846,8 @@ function ParticipantStudyContent() {
               const question = block.type === "question"
                 ? session.questions.find(q => q.id === block.question_id) : undefined;
               const shortcut = blockShortcuts.find(item => item.id === block.id)?.shortcut;
+              const choiceMode = block.content?.choiceMode ?? "text";
+              const choiceOptions = Array.isArray(block.content?.choiceOptions) ? block.content.choiceOptions : [];
               return <article id={`block-${block.position}`} key={block.id}
                 onFocusCapture={(event) => {
                   if (followingLeader && event.target instanceof HTMLElement &&
@@ -799,6 +863,21 @@ function ParticipantStudyContent() {
                 ) : question ? (<>
                 <p className="text-sm font-semibold text-indigo-700">{t("live.question")} {question.number}</p>
                 <h2 className="mt-2 whitespace-pre-wrap break-words text-lg font-semibold leading-relaxed sm:text-xl">{question.text}</h2>
+                {(choiceMode === "single" || choiceMode === "multiple") && choiceOptions.length > 0 && <section className="mt-5 space-y-3" aria-label={language === "ro" ? "Variante de răspuns" : "Answer choices"}>
+                  <h3 className="font-semibold text-slate-800">{language === "ro" ? "Alege răspunsul" : "Choose your answer"}</h3>
+                  {choiceOptions.map((option, i) => {
+                    let chosen: number[] = [];
+                    try { const raw = JSON.parse(tableAnswers[question.id]?.__mc_choice ?? "[]"); if (Array.isArray(raw)) chosen = raw.filter((n): n is number => Number.isInteger(n)); } catch {}
+                    const checked = chosen.includes(i);
+                    return <label key={i} className="flex min-h-11 items-center gap-3 rounded-lg border border-slate-300 bg-slate-50 p-3 text-sm">
+                      <input type={choiceMode === "single" ? "radio" : "checkbox"} name={`mc-${question.id}`} checked={checked} disabled={!notesLoaded}
+                        onChange={event => updateTableAnswer(question.id, "__mc_choice", JSON.stringify(choiceMode === "single" ? [i] : event.target.checked ? [...chosen, i] : chosen.filter(n => n !== i)))} />
+                      <span className="flex-1"><strong>{String.fromCharCode(65+i)}.</strong> {option}</span>
+                      {revealedMCAnswers[question.id]?.includes(i) && <span className="text-xs font-semibold text-emerald-700">✓ {language === "ro" ? "Corect" : "Correct"}</span>}
+                    </label>;
+                  })}
+                  <p className="text-xs text-slate-500">{language === "ro" ? "Răspunsurile sunt salvate împreună cu notițele; nu există punctaje sau clasament." : "Your choices are saved with your notes; there are no scores or rankings."}</p>
+                </section>}
                 {(question.supplements ?? []).length > 0 && (
                   <section className="mt-5 space-y-3" aria-label={`${t("live.additional")} — ${t("live.question")} ${question.number}`}>
                     <h3 className="font-semibold text-slate-800">{t("live.additional")}</h3>
@@ -908,6 +987,23 @@ function ParticipantStudyContent() {
         )}
         {error && <p role="alert" className="mt-6 text-sm text-red-600">{error}</p>}
       </div>
+      {immersiveOpen && activeImmersive && <section role="dialog" aria-modal="true" aria-label={language === "ro" ? "Slide pe tot ecranul" : "Immersive slide"}
+        className="fixed inset-0 z-[70] flex flex-col bg-slate-950 text-white" style={{ paddingBottom: "env(safe-area-inset-bottom)" }}>
+        <header className="flex shrink-0 items-center justify-between gap-3 bg-slate-900 px-4 py-2">
+          <span className="text-sm font-semibold">{session.study_title}</span>
+          <button type="button" className="rounded border border-white/50 px-3 py-2 text-sm" onClick={() => setClosedImmersiveId(activeImmersive.id)}>
+            {language === "ro" ? "Închide ecranul complet" : "Exit expanded view"} ✕
+          </button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-auto p-2 sm:p-4">
+          <PresentationPreview content={activeImmersive.content ?? {}} type="slide" />
+        </div>
+        <nav className="grid shrink-0 grid-cols-3 gap-2 bg-slate-900 p-3" aria-label={language === "ro" ? "Navigare în studiu" : "Study navigation"}>
+          <button type="button" disabled={activeIndex <= 0} onClick={() => { const prev = availableBlocks[activeIndex - 1]; if (prev) { setClosedImmersiveId(""); navigateBlock(prev.position); } }} className="min-h-11 rounded border border-white/40 px-2 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>
+          <button type="button" onClick={() => { setClosedImmersiveId(activeImmersive.id); followLeader(); }} className="min-h-11 rounded border border-white/40 px-2 text-sm">{language === "ro" ? "Urmează leaderul" : "Follow Leader"}</button>
+          <button type="button" disabled={activeIndex < 0 || activeIndex >= availableBlocks.length - 1} onClick={() => { const next = availableBlocks[activeIndex + 1]; if (next) { setClosedImmersiveId(""); navigateBlock(next.position); } }} className="min-h-11 rounded border border-white/40 px-2 disabled:opacity-40">{language === "ro" ? "Înainte" : "Next"} →</button>
+        </nav>
+      </section>}
       {session.status === "live" && availableBlocks.length > 0 && (
         <nav aria-label="Study block navigation" className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-200 bg-white/95 px-3 pt-2 shadow-lg backdrop-blur-sm" style={{ paddingBottom: "max(0.75rem, env(safe-area-inset-bottom))" }}>
           <div className="mx-auto max-w-3xl">

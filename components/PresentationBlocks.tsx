@@ -1,7 +1,9 @@
 "use client";
-import { useId, useState } from "react";
+import { useId, useRef, useState } from "react";
+import type { PointerEvent as ReactPointerEvent } from "react";
 import { supabase } from "../lib/supabase";
 import { useEditorTranslation } from "./EditorTranslation";
+import { useLanguage } from "./LanguageProvider";
 
 export type PresentationStyle = {
   background?: string;
@@ -12,9 +14,18 @@ export type PresentationStyle = {
   italic?: boolean;
   backgroundImage?: string;
   backgroundOverlay?: number;
+  imageX?: number;
+  imageY?: number;
+  imageZoom?: number;
+  textX?: number;
+  textY?: number;
+  textWidth?: number;
+  immersive?: boolean;
+  showPassage?: boolean;
+  showDescription?: boolean;
 };
 export type PresentationContent = PresentationStyle & {
-  title?: string; body?: string; imageUrl?: string; leaderNotes?: string; pollOptions?: string[];
+  title?: string; body?: string; imageUrl?: string; leaderNotes?: string; pollOptions?: string[]; choiceMode?: "text" | "single" | "multiple"; choiceOptions?: string[];
 };
 // Shared font sizes for live, full-study, and presentation previews.
 // Keeping these in one place prevents individual previews ignoring the editor selection.
@@ -41,21 +52,88 @@ export function PresentationPreview({ content, type = "slide", compact = false }
   const textColor = content.textColor || "#ffffff";
   const align = content.textAlign || "center";
   const sizes = getPresentationFontSizes(content.fontSize, compact);
+  const customText = content.textX !== undefined || content.textY !== undefined || content.textWidth !== undefined;
+  const imagePosition = `${content.imageX ?? 50}% ${content.imageY ?? 50}%`;
+  const imageSize = content.imageZoom && content.imageZoom !== 100 ? `${content.imageZoom}% auto` : "cover";
   return <div className={`relative isolate flex w-full flex-col justify-center overflow-hidden rounded-xl ${compact ? "min-h-64 p-6" : "min-h-[75dvh] p-6 sm:p-12"}`}
     style={{ backgroundColor: background, color: textColor, textAlign: align }}>
-    {safeBackgroundImage && <div aria-hidden="true" className="absolute inset-0 -z-20 bg-cover bg-center" style={{ backgroundImage: `url("${safeBackgroundImage.replaceAll('"', "%22")}")` }} />}
+    {safeBackgroundImage && <div aria-hidden="true" className="absolute inset-0 -z-20 bg-cover bg-center" style={{ backgroundImage: `url("${safeBackgroundImage.replaceAll('"', "%22")}")`, backgroundPosition: imagePosition, backgroundSize: imageSize }} />}
     {safeBackgroundImage && <div aria-hidden="true" className="absolute inset-0 -z-10" style={{ backgroundColor: `rgba(0,0,0,${(content.backgroundOverlay ?? 35) / 100})` }} />}
-    <div className="mx-auto w-full max-w-6xl">
+    <div className={customText ? "absolute z-10" : "relative mx-auto w-full max-w-6xl"}
+      style={customText ? { left: `${content.textX ?? 10}%`, top: `${content.textY ?? 25}%`, width: `${content.textWidth ?? 80}%`, maxHeight: "92%", overflow: "auto" } : undefined}>
       {content.title && <h2 className="mb-6 break-words leading-tight" style={{ fontSize: sizes.title, fontWeight: content.bold ? 800 : 700, fontStyle: content.italic ? "italic" : "normal" }}>{content.title}</h2>}
       {type === "image" && content.imageUrl && <img src={content.imageUrl} alt={content.title || tr("Study illustration")} className={`mx-auto w-auto max-w-full rounded-lg object-contain ${compact ? "max-h-52" : "max-h-[65dvh]"}`} />}
       {content.body && <p className="whitespace-pre-wrap break-words leading-relaxed" style={{ fontSize: sizes.body, fontWeight: content.bold ? 700 : 400, fontStyle: content.italic ? "italic" : "normal" }}>{content.body}</p>}
     </div>
   </div>;
 }
+/** Pointer-based layout editor. Coordinates are percentages of the slide, so
+ * all participant and projector sizes share the same composition. */
+export function SlideCanvasEditor({ value, onChange, disabled = false }: {
+  value: PresentationContent; onChange: (change: Partial<PresentationContent>) => void; disabled?: boolean;
+}) {
+  const drag = useRef<{ target: "image" | "text"; x: number; y: number; startX: number; startY: number } | null>(null);
+  const bg = value.backgroundImage?.startsWith("https://") ? value.backgroundImage : "";
+  const clamp = (n: number, min: number, max: number) => Math.min(max, Math.max(min, Math.round(n)));
+  function start(event: ReactPointerEvent<HTMLDivElement>, target: "image" | "text") {
+    if (disabled) return;
+    event.preventDefault();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    drag.current = { target, x: event.clientX, y: event.clientY,
+      startX: target === "image" ? value.imageX ?? 50 : value.textX ?? 10,
+      startY: target === "image" ? value.imageY ?? 50 : value.textY ?? 25 };
+  }
+  function move(event: ReactPointerEvent<HTMLDivElement>) {
+    if (!drag.current || disabled) return;
+    const area = event.currentTarget.closest("[data-slide-canvas]")?.getBoundingClientRect();
+    if (!area) return;
+    const x = drag.current.startX + (event.clientX - drag.current.x) / area.width * 100;
+    const y = drag.current.startY + (event.clientY - drag.current.y) / area.height * 100;
+    if (drag.current.target === "text") onChange({ textX: clamp(x, 0, 95), textY: clamp(y, 0, 90) });
+    else onChange({ imageX: clamp(x, 0, 100), imageY: clamp(y, 0, 100) });
+  }
+  const tx = value.textX ?? 10, ty = value.textY ?? 25, tw = value.textWidth ?? 80;
+  return <section className="space-y-3 rounded-xl border border-indigo-200 bg-white p-3">
+    <h4 className="text-sm font-semibold text-slate-800">Drag the text box or drag the background to reposition / Mută textul sau fundalul</h4>
+    <div data-slide-canvas className="relative aspect-video touch-none overflow-hidden rounded-lg border border-slate-300"
+      style={{ backgroundColor: value.background ?? "#0f172a" }}>
+      {bg && <div className="absolute inset-0 cursor-move touch-none" role="img" aria-label="Drag background image"
+        onPointerDown={event => start(event, "image")} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
+        style={{ backgroundImage: `url("${bg.replaceAll('"', '%22')}")`, backgroundPosition: `${value.imageX ?? 50}% ${value.imageY ?? 50}%`, backgroundSize: value.imageZoom && value.imageZoom !== 100 ? `${value.imageZoom}% auto` : "cover" }} />}
+      {bg && <div className="pointer-events-none absolute inset-0" style={{ backgroundColor: `rgba(0,0,0,${(value.backgroundOverlay ?? 35) / 100})` }} />}
+      <div className="absolute cursor-move touch-none rounded border-2 border-dashed border-yellow-300/90 bg-black/10 p-2 text-sm sm:text-base"
+        onPointerDown={event => start(event, "text")} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}
+        style={{ left: `${tx}%`, top: `${ty}%`, width: `${tw}%`, maxHeight: "80%", overflow: "hidden", textAlign: value.textAlign ?? "center", color: value.textColor ?? "white" }}>
+        <p className="font-bold">{value.title || "Title / Titlu"}</p>
+        <p className="whitespace-pre-wrap text-xs">{value.body || "Text"}</p>
+      </div>
+    </div>
+    <div className="grid gap-3 sm:grid-cols-2">
+      <label className="text-sm">{`Image zoom / Zoom imagine: ${value.imageZoom ?? 100}%`}
+        <input type="range" min="50" max="300" step="5" disabled={disabled || !bg} value={value.imageZoom ?? 100} onChange={e => onChange({ imageZoom: Number(e.target.value) })} className="block w-full" /></label>
+      <label className="text-sm">{`Text box width / Lățime text: ${tw}%`}
+        <input type="range" min="20" max="100" step="5" disabled={disabled} value={tw} onChange={e => onChange({ textWidth: Number(e.target.value) })} className="block w-full" /></label>
+      <label className="text-sm">{`Background horizontal / Fundal X: ${value.imageX ?? 50}%`}
+        <input type="range" min="0" max="100" disabled={disabled || !bg} value={value.imageX ?? 50} onChange={e => onChange({ imageX: Number(e.target.value) })} className="block w-full" /></label>
+      <label className="text-sm">{`Background vertical / Fundal Y: ${value.imageY ?? 50}%`}
+        <input type="range" min="0" max="100" disabled={disabled || !bg} value={value.imageY ?? 50} onChange={e => onChange({ imageY: Number(e.target.value) })} className="block w-full" /></label>
+      <label className="text-sm">{`Text horizontal / Text X: ${tx}%`}
+        <input type="range" min="0" max="95" disabled={disabled} value={tx} onChange={e => onChange({ textX: Number(e.target.value) })} className="block w-full" /></label>
+      <label className="text-sm">{`Text vertical / Text Y: ${ty}%`}
+        <input type="range" min="0" max="90" disabled={disabled} value={ty} onChange={e => onChange({ textY: Number(e.target.value) })} className="block w-full" /></label>
+    </div>
+    <button type="button" disabled={disabled} onClick={() => onChange({ imageX: 50, imageY: 50, imageZoom: 100, textX: 10, textY: 25, textWidth: 80 })}
+      className="rounded border border-indigo-300 px-3 py-2 text-sm text-indigo-800">Reset layout / Resetează pozițiile</button>
+  </section>;
+}
+
 export function PresentationStyleEditor({ value, onChange, disabled = false, type = "slide", onUploadStateChange }: {
   value: PresentationContent; onChange: (change: Partial<PresentationContent>) => void; disabled?: boolean; type?: "slide" | "text" | "image"; onUploadStateChange?: (uploading: boolean) => void;
 }) {
   const tr = useEditorTranslation();
+  const presetSelectId = useId();
+  const { language } = useLanguage();
+  const isRomanian = language === "ro";
   const backgroundInputId = useId();
   const [uploadingBackground, setUploadingBackground] = useState(false);
   const [backgroundError, setBackgroundError] = useState("");
@@ -81,6 +159,27 @@ export function PresentationStyleEditor({ value, onChange, disabled = false, typ
   }
   return <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
     <h3 className="font-semibold">{tr("Presentation appearance")}</h3>
+    {type === "slide" && <div className="rounded-lg border border-indigo-200 bg-indigo-50 p-3">
+      <label htmlFor={presetSelectId} className="mb-1 block text-sm font-semibold text-indigo-900">{isRomanian ? "Aranjament rapid pentru slide" : "Slide layout presets"}</label>
+      <select id={presetSelectId} disabled={disabled} defaultValue="" onChange={event => {
+        const preset = event.currentTarget.value;
+        event.currentTarget.value = "";
+        if (preset === "center") onChange({ textAlign: "center", textX: 10, textY: 28, textWidth: 80, fontSize: "large", imageX: 50, imageY: 50, imageZoom: 100 });
+        if (preset === "left") onChange({ textAlign: "left", textX: 7, textY: 23, textWidth: 42, imageX: 70, imageY: 50, imageZoom: 100 });
+        if (preset === "right") onChange({ textAlign: "left", textX: 54, textY: 23, textWidth: 40, imageX: 30, imageY: 50, imageZoom: 100 });
+        if (preset === "background") onChange({ textAlign: "center", textX: 8, textY: 30, textWidth: 84, imageX: 50, imageY: 50, imageZoom: 100, backgroundOverlay: 45 });
+        if (preset === "passage") onChange({ textAlign: "center", textX: 12, textY: 18, textWidth: 76, fontSize: "extra-large", imageX: 50, imageY: 50, imageZoom: 100 });
+      }} className="w-full rounded-lg border border-indigo-300 bg-white p-2 text-sm text-slate-900">
+        <option value="">{isRomanian ? "Alege un aranjament…" : "Choose a preset…"}</option>
+        <option value="center">{isRomanian ? "Titlu centrat" : "Centered title"}</option>
+        <option value="left">{isRomanian ? "Text stânga · imagine dreapta" : "Text left · image focus right"}</option>
+        <option value="right">{isRomanian ? "Text dreapta · imagine stânga" : "Text right · image focus left"}</option>
+        <option value="background">{isRomanian ? "Imagine pe tot fundalul" : "Full background image"}</option>
+        <option value="passage">{isRomanian ? "Pasaj biblic · text mare" : "Bible passage · large text"}</option>
+      </select>
+      <p className="mt-1 text-xs text-indigo-800">{isRomanian ? "Schimbă poziția și dimensiunea textului, fără să șteargă imaginea sau conținutul. Poți ajusta ulterior." : "Sets text and image positioning without replacing your image or content. You can fine-tune afterwards."}</p>
+    </div>}
+
     <div className="grid gap-4 sm:grid-cols-2">
       <label className="block text-sm font-medium">{tr("Text alignment")}
         <select disabled={disabled} value={value.textAlign || "center"} onChange={e => onChange({ textAlign: e.target.value as PresentationStyle["textAlign"] })} className="mt-1 w-full rounded-lg border bg-white p-2">
@@ -111,6 +210,12 @@ export function PresentationStyleEditor({ value, onChange, disabled = false, typ
       {uploadingBackground && <p className="text-sm">{tr("Uploading image...")}</p>}
       {backgroundError && <p role="alert" className="text-sm text-red-600">{backgroundError}</p>}
     </div>}
+    {type === "slide" && <>
+      <label className="flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={!!value.immersive} disabled={disabled} onChange={e => onChange({ immersive: e.target.checked })} />
+        Immersive slide for participants / Slide pe tot ecranul participanților
+      </label>
+      <SlideCanvasEditor value={value} onChange={onChange} disabled={disabled} />
+    </>}
     <details className="rounded-lg border border-slate-200 bg-white p-3">
       <summary className="cursor-pointer select-none text-sm font-medium text-slate-800">{tr("Leader Notes")} <span className="font-normal text-slate-500">{tr("(private · optional)")}</span>{value.leaderNotes?.trim() && <span className="ml-2 text-xs font-semibold text-indigo-700">{tr("Notes added")}</span>}</summary>
       <label className="mt-3 block text-sm font-medium">{tr("Notes for this block")}

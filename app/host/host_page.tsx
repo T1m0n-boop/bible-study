@@ -6,10 +6,12 @@ import PollEditor from "../../components/PollEditor";
 import StudyPreview from "../../components/StudyPreview";
 import { useLanguage } from "../../components/LanguageProvider";
 import { useEditorTranslation } from "../../components/EditorTranslation";
+import { useStudyHistory } from "../../components/useStudyHistory";
 import { supabase } from "../../lib/supabase";
 import { upgradeLegacyDraft } from "../../lib/studyFormat";
 import QuestionTableBuilder, { type QuestionTableConfig, validateQuestionTable, normalizeQuestionTable } from "../../components/QuestionTableBuilder";
 import { PresentationStyleEditor, type PresentationContent } from "../../components/PresentationBlocks";
+import QuestionChoiceEditor, { type ChoiceMode } from "../../components/QuestionChoiceEditor";
 import QuestionSupplementBuilder, { type SupplementItem, validateSupplementItems } from "../../components/QuestionSupplementBuilder";
 
 type StudyQuestion = {
@@ -18,6 +20,9 @@ type StudyQuestion = {
   leader_notes: string;
   table_config: QuestionTableConfig | null;
   supplements: SupplementItem[];
+  choiceMode: ChoiceMode;
+  choiceOptions: string[];
+  correctAnswers: number[];
 };
 type ContentBlock = { id: string; type: "question" | "slide" | "text" | "image" | "poll"; title: string; body: string; imageUrl: string; } & PresentationContent;
 type StudyDraft = {
@@ -25,6 +30,7 @@ type StudyDraft = {
   passage: string;
   description: string;
   leader_notes: string;
+  introSlide: PresentationContent | null;
   questions: StudyQuestion[];
   blocks: ContentBlock[];
 };
@@ -33,7 +39,7 @@ const RECOVERY_PREFIX = "bible-study-host-recovery-v1:";
 type RecoverySnapshot = { savedAt: string; draft: StudyDraft };
 
 function emptyQuestion(): StudyQuestion {
-  return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [] };
+  return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [], choiceMode: "text", choiceOptions: [], correctAnswers: [] };
 }
 function newBlock(type: ContentBlock["type"], id = crypto.randomUUID()): ContentBlock {
   return { id, type, title: "", body: "", imageUrl: "", pollOptions: type === "poll" ? ["", ""] : undefined };
@@ -41,7 +47,7 @@ function newBlock(type: ContentBlock["type"], id = crypto.randomUUID()): Content
 function emptyDraft(): StudyDraft {
   // Start with no content. Leaders choose whether to begin with a question,
   // slide, text passage, or image.
-  return { title: "", passage: "", description: "", leader_notes: "", questions: [], blocks: [] };
+  return { title: "", passage: "", description: "", leader_notes: "", introSlide: null, questions: [], blocks: [] };
 }
 
 
@@ -187,6 +193,7 @@ export default function HostPage() {
   const [previewOpen, setPreviewOpen] = useState(false);
   const [uploadingCount, setUploadingCount] = useState(0);
   const [collapsedIds, setCollapsedIds] = useState<string[]>([]);
+  const [studySearch, setStudySearch] = useState("");
   const dragSourceId = useRef<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -234,6 +241,26 @@ export default function HostPage() {
   }, [dirty, draft, recoveryKey, recoveryAvailable, saving]);
 
   function markChanged() { setDirty(true); setRecoveryStatus("idle"); setMessage(""); }
+  const history = useStudyHistory(draft, setDraft,
+    !saving,
+    () => { markChanged(); });
+
+  // Keep native text-field Undo/Redo intact; shortcuts apply to block/layout changes
+  // only when focus is outside an editable field.
+  useEffect(() => {
+    const onHistoryKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "z") return;
+      const target = event.target as HTMLElement | null;
+      if (target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (event.shiftKey ? history.canRedo : history.canUndo) {
+        event.preventDefault();
+        if (event.shiftKey) history.redo(); else history.undo();
+      }
+    };
+    window.addEventListener("keydown", onHistoryKey);
+    return () => window.removeEventListener("keydown", onHistoryKey);
+  }, [history]);
+
   function toggleCollapsed(id: string) {
     setCollapsedIds(old => old.includes(id) ? old.filter(item => item !== id) : [...old, id]);
   }
@@ -306,7 +333,7 @@ export default function HostPage() {
       }));
       setRecoveryAvailable(false);
       setDraft(upgradeLegacyDraft({ title: restored.title, passage: restored.passage ?? "",
-        description: restored.description ?? "", leader_notes: restored.leader_notes ?? "",
+        description: restored.description ?? "", leader_notes: restored.leader_notes ?? "", introSlide: restored.introSlide ?? null,
         questions, blocks: restored.blocks }));
       setCollapsedIds([]);
       setDirty(true);
@@ -353,7 +380,7 @@ export default function HostPage() {
       }));
       setDraft(upgradeLegacyDraft({
         title: parsed.title ?? "", passage: parsed.passage ?? "",
-        description: parsed.description ?? "", leader_notes: parsed.leader_notes ?? "",
+        description: parsed.description ?? "", leader_notes: parsed.leader_notes ?? "", introSlide: parsed.introSlide ?? null,
         questions,
         blocks: Array.isArray(parsed.blocks) ? parsed.blocks : questions.map(q => newBlock("question", q.id)),
       }));
@@ -382,6 +409,10 @@ export default function HostPage() {
       : "Template loaded. You can edit every question and block before saving."));
   }
 
+  function updateIntroSlide(change: Partial<PresentationContent>) {
+    setDraft(old => old ? { ...old, introSlide: { ...(old.introSlide ?? {}), ...change } } : old);
+    markChanged();
+  }
   function updateField(field: "title" | "passage" | "description" | "leader_notes", value: string) {
     setDraft(old => old ? { ...old, [field]: value } : old);
     markChanged();
@@ -418,6 +449,24 @@ export default function HostPage() {
     });
     markChanged();
   }
+  function moveBlockTo(id: string, destination: number) {
+    setDraft(old => {
+      if (!old || destination < 1 || destination > old.blocks.length) return old;
+      const blocks = [...old.blocks];
+      const from = blocks.findIndex(block => block.id === id);
+      if (from < 0 || from === destination - 1) return old;
+      const [moved] = blocks.splice(from, 1);
+      blocks.splice(destination - 1, 0, moved);
+      return { ...old, blocks };
+    });
+    markChanged();
+  }
+  function jumpToBlock(id: string) {
+    setCollapsedIds(current => current.filter(value => value !== id));
+    window.requestAnimationFrame(() => window.requestAnimationFrame(() =>
+      document.getElementById(`editor-block-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })
+    ));
+  }
   function updateBlock(id: string, change: Partial<ContentBlock>) {
     setDraft(old => old ? { ...old, blocks: old.blocks.map(b => b.id === id ? { ...b, ...change } : b) } : old);
     markChanged();
@@ -436,6 +485,11 @@ export default function HostPage() {
       }
     }
     for (let i = 0; i < value.questions.length; i++) {
+      const question = value.questions[i];
+      if ((question.choiceMode ?? "text") !== "text" && ((question.choiceOptions ?? []).length < 2 || (question.choiceOptions ?? []).length > 8 || (question.choiceOptions ?? []).some(option => !option.trim())))
+        return language === "ro" ? "Fiecare întrebare cu variante necesită 2–8 variante completate." : "Multiple-choice questions need 2–8 nonempty answers.";
+      if (question.choiceMode === "single" && (question.correctAnswers ?? []).length > 1)
+        return language === "ro" ? "Alege cel mult un răspuns corect." : "Choose at most one correct answer.";
       const tableError = validateQuestionTable(value.questions[i].table_config);
       if (tableError) return `${tr("Question")} ${i + 1}: ${tableError}`;
       const supplementError = validateSupplementItems(value.questions[i].supplements);
@@ -472,6 +526,7 @@ export default function HostPage() {
         passage: draft.passage.trim() || null,
         description: draft.description.trim(),
         leader_notes: draft.leader_notes.trim() || null,
+        intro_slide: draft.introSlide,
       }).select("id").single();
       if (studyError || !study) throw new Error("Could not save study: " + (studyError?.message ?? tr("Unknown error")));
       // Questions keep their own numbering; non-question blocks do not consume question numbers.
@@ -501,6 +556,15 @@ export default function HostPage() {
         const { error: itemError } = await supabase.from("study_question_items").insert(itemRows);
         if (itemError) throw new Error("Study created, but supplementary items could not be saved: " + itemError.message + ". Check the created study before retrying.");
       }
+      // Save leader-only answer keys separately from participant-visible blocks.
+      for (let i = 0; i < orderedQuestions.length; i++) {
+        const q = orderedQuestions[i];
+        if (!q.choiceMode || q.choiceMode === "text" || !(q.correctAnswers ?? []).length) continue;
+        const questionId = idByNumber.get(i + 1);
+        if (!questionId) throw new Error("Missing question for answer key.");
+        const { error: keyError } = await supabase.from("study_question_mc_keys").insert({ question_id: questionId, correct_answers: q.correctAnswers });
+        if (keyError) throw new Error("Could not save answer key: " + keyError.message);
+      }
       let questionIndex = 0;
       const blockRows = draft.blocks.map((block, sort_order) => {
         const question_id = block.type === "question" ? idByNumber.get(++questionIndex) : null;
@@ -509,12 +573,12 @@ export default function HostPage() {
           block_type: block.type,
           sort_order,
           question_id: question_id ?? null,
-          content: block.type === "question" ? {} : {
+          content: block.type === "question" ? (() => { const q = draft.questions.find(q => q.id === block.id); return { choiceMode: q?.choiceMode ?? "text", choiceOptions: q?.choiceOptions ?? [] }; })() : {
             title: block.title.trim(),
             body: block.body.trim(),
             imageUrl: block.imageUrl.trim(),
             background: block.background, textColor: block.textColor, textAlign: block.textAlign,
-            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
+            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, imageX: block.imageX, imageY: block.imageY, imageZoom: block.imageZoom, textX: block.textX, textY: block.textY, textWidth: block.textWidth, immersive: block.immersive, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
           },
         };
       });
@@ -538,6 +602,12 @@ export default function HostPage() {
   return <><main className="min-h-screen bg-slate-50 text-slate-900">
     <div className="mx-auto max-w-3xl px-4 pb-36 pt-8 sm:px-6 sm:py-10">
       <h1 className="mb-2 text-3xl font-bold">{tr("Create a Bible Study")}</h1>
+      <div className="sticky top-2 z-40 mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-indigo-300 bg-indigo-50/95 p-2 shadow-md backdrop-blur-sm sm:top-4" role="group" aria-label={language === "ro" ? "Istoricul modificărilor" : "Edit history"}>
+        <button type="button" disabled={!history.canUndo} onClick={history.undo} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600">↶ {language === "ro" ? "Anulează" : "Undo"}</button>
+        <button type="button" disabled={!history.canRedo} onClick={history.redo} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600">↷ {language === "ro" ? "Refă" : "Redo"}</button>
+        <a href="#study-editor-blocks" className="min-h-11 rounded-lg border border-indigo-600 bg-white px-4 py-2 text-sm font-semibold text-indigo-800 sm:hidden">{language === "ro" ? "Salt la blocuri ↓" : "Jump to blocks ↓"}</a>
+        <span className="hidden text-xs text-slate-600 sm:inline">{language === "ro" ? "Istoric doar pentru această sesiune de editare" : "History for this editing session only"}</span>
+      </div>
       {savedDraftAvailable && <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-3">
         <p className="text-sm text-indigo-900">{tr("Starting a new blank study. An earlier draft is available if you want to continue it.")}</p>
         <button type="button" disabled={saving} onClick={resumeSavedDraft} className="rounded-lg border border-indigo-600 bg-white px-4 py-2 text-sm font-semibold text-indigo-700 hover:bg-indigo-100 disabled:opacity-50">{tr("Resume Saved Draft")}</button>
@@ -562,15 +632,18 @@ export default function HostPage() {
             : (language === "ro" ? "Modificări nesalvate în Supabase" : "Changes not saved to Supabase")}
       </p>}
       <p className="mb-8 text-slate-600">{tr("Combine questions, slides, images, and text in any order.")}</p>
-      <section aria-label={language === "ro" ? "Modele de studiu" : "Study templates"}
-        className="mb-6 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
-        <div className="mb-3">
-          <h2 className="font-semibold text-slate-900">{language === "ro" ? "Începe cu un model (opțional)" : "Start with a template (optional)"}</h2>
-          <p className="mt-1 text-sm text-slate-600">{language === "ro"
-            ? "Alege o structură gata pregătită sau continuă cu studiul gol. Fiecare bloc poate fi modificat."
-            : "Choose a starter structure or keep your study blank. Every block can be edited."}</p>
-        </div>
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+      <details className="group mb-6 rounded-2xl border border-slate-200 bg-white shadow-sm">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 p-4 sm:p-5 marker:hidden [&::-webkit-details-marker]:hidden" aria-label={language === "ro" ? "Extinde sau restrânge modelele de studiu" : "Expand or collapse study templates"}>
+          <span className="min-w-0">
+            <span className="block font-semibold text-slate-900">{language === "ro" ? "Începe cu un model (opțional)" : "Start with a template (optional)"}</span>
+            <span className="mt-1 block text-sm text-slate-600">{language === "ro"
+              ? "Alege o structură gata pregătită sau continuă cu studiul gol. Fiecare bloc poate fi modificat."
+              : "Choose a starter structure or keep your study blank. Every block can be edited."}</span>
+          </span>
+          <span className="shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm group-open:hidden">{language === "ro" ? "Extinde ▾" : "Expand ▾"}</span>
+          <span className="hidden shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm group-open:inline">{language === "ro" ? "Restrânge ▴" : "Collapse ▴"}</span>
+        </summary>
+        <div className="grid grid-cols-1 gap-2 border-t border-slate-200 p-4 sm:grid-cols-2 sm:p-5">
           {([
             ["blank", language === "ro" ? "Studiu gol" : "Blank study", language === "ro" ? "Începe de la zero" : "Start from scratch"],
             ["discussion", language === "ro" ? "Studiu de discuție" : "Discussion study", language === "ro" ? "Introducere, 3 întrebări, concluzie" : "Introduction, 3 questions, conclusion"],
@@ -584,20 +657,35 @@ export default function HostPage() {
             </button>
           ))}
         </div>
-      </section>
+      </details>
       <details className="group rounded-2xl border border-slate-200 bg-white shadow-sm">
         <summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-6 py-5 marker:hidden [&::-webkit-details-marker]:hidden">
           <span className="min-w-0">
             <span className="block text-lg font-semibold text-slate-900">{tr("Study Introduction")}</span>
             <span className="mt-1 block truncate text-sm text-slate-500">{draft.title.trim() || "Title, Bible passage, description and leader notes"}</span>
           </span>
-          <span className="shrink-0 text-sm font-medium text-indigo-700 group-open:hidden">{tr("Expand ▾")}</span>
-          <span className="hidden shrink-0 text-sm font-medium text-indigo-700 group-open:inline">{tr("Collapse ▴")}</span>
+          <span className="shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm group-open:hidden">{tr("Expand ▾")}</span>
+          <span className="hidden shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm group-open:inline">{tr("Collapse ▴")}</span>
         </summary>
         <div className="space-y-6 border-t border-slate-200 px-6 py-6">
           <label className="block font-medium">{tr("Study Title")} <span className="text-sm font-normal text-slate-500">{tr("(required)")}</span><input value={draft.title} onChange={e => updateField("title", e.target.value)} placeholder={tr("e.g. Trusting God in Difficult Times")} className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" /></label>
           <label className="block font-medium">{tr("Bible Passage")} <span className="text-sm font-normal text-slate-500">{tr("(optional · one or more references)")}</span><input value={draft.passage} onChange={e => updateField("passage", e.target.value)} placeholder={tr("e.g. Psalm 11:1–7, Romans 8:31–39 (or leave blank)")} className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" /></label>
           <label className="block font-medium">{tr("Study Description")}<textarea value={draft.description} onChange={e => updateField("description", e.target.value)} rows={3} placeholder={tr("What is the main purpose of this study?")} className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" /></label>
+          <details className="rounded-xl border border-indigo-200 bg-indigo-50 p-4">
+            <summary className="cursor-pointer font-semibold text-indigo-900">{language === "ro" ? "Slide de bun venit (opțional)" : "Welcome introduction slide (optional)"}</summary>
+            <label className="mt-3 flex items-center gap-2 text-sm font-medium">
+              <input type="checkbox" checked={!!draft.introSlide} disabled={saving}
+                onChange={event => { setDraft(old => old ? { ...old, introSlide: event.target.checked ? { background: "#0f172a", textColor: "#ffffff", textAlign: "center", backgroundOverlay: 35 } : null } : old); markChanged(); }} />
+              {language === "ro" ? "Arată slide-ul de bun venit participanților" : "Show a welcome slide when participants join"}
+            </label>
+            {draft.introSlide && <div className="mt-4 space-y-3">
+              <p className="text-sm text-slate-600">{language === "ro" ? "Titlul, pasajul și descrierea sunt preluate automat din introducerea studiului. Notițele leaderului rămân private." : "Title, passage and description come from the study introduction. Leader notes remain private."}</p>
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.introSlide.showPassage !== false} disabled={saving} onChange={e => updateIntroSlide({ showPassage: e.target.checked })} />{language === "ro" ? "Arată pasajul biblic" : "Show Bible passage"}</label>
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.introSlide.showDescription !== false} disabled={saving} onChange={e => updateIntroSlide({ showDescription: e.target.checked })} />{language === "ro" ? "Arată descrierea" : "Show description"}</label>
+              <PresentationStyleEditor type="slide" value={{ ...draft.introSlide, title: draft.title, body: [draft.introSlide.showPassage === false ? "" : draft.passage, draft.introSlide.showDescription === false ? "" : draft.description].filter(Boolean).join("\n") }}
+                onChange={updateIntroSlide} disabled={saving} onUploadStateChange={trackUpload} />
+            </div>}
+          </details>
           <details className="rounded-xl border border-slate-200 bg-slate-50 p-4">
             <summary className="cursor-pointer select-none font-medium text-slate-800">{tr("General Leader Notes")} <span className="text-sm font-normal text-slate-500">{tr("(private · optional)")}</span>{draft.leader_notes.trim() && <span className="ml-2 text-xs font-semibold text-indigo-700">{tr("Notes added")}</span>}</summary>
             <label className="mt-4 block text-sm font-medium" htmlFor="general-leader-notes">{tr("Notes for the study leader")}</label>
@@ -610,13 +698,39 @@ export default function HostPage() {
         <h2 className="text-2xl font-semibold">{tr("Study Content")}</h2>
         <p className="text-sm text-amber-800 rounded-lg border border-amber-200 bg-amber-50 p-3">{tr("Drag the ⠿ handle to reorder blocks, or use ↑ ↓. Duplicate and collapse blocks to organize longer studies.")}</p>
         {dirty && <p role="status" className="text-sm font-medium text-amber-800">{tr("Unsaved changes — save a draft or save to Supabase before leaving.")}</p>}
-        {draft.blocks.length > 0 && <details className="rounded-xl border border-indigo-100 bg-indigo-50 p-3">
-          <summary className="cursor-pointer text-sm font-semibold text-indigo-900">{language === "ro" ? "Cuprins · Salt la bloc" : "Outline · Jump to block"} ({draft.blocks.length})</summary>
+        {draft.blocks.length > 0 && <section className="rounded-xl border border-indigo-200 bg-white p-3 shadow-sm" aria-label={language === "ro" ? "Caută în studiu" : "Search within study"}>
+          <label htmlFor="study-content-search" className="mb-1 block text-sm font-semibold text-slate-800">{language === "ro" ? "Caută în studiu" : "Search within study"}</label>
+          <input id="study-content-search" type="search" value={studySearch} onChange={event => setStudySearch(event.target.value)} placeholder={language === "ro" ? "Caută întrebări, slide-uri, referințe, notițe…" : "Search questions, slides, references, notes…"}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+          {studySearch.trim() && (() => {
+            const query = studySearch.trim().toLocaleLowerCase();
+            const matches = draft.blocks.map((block, index) => {
+              const question = block.type === "question" ? draft.questions.find(q => q.id === block.id) : null;
+              const title = question?.text || block.title || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type);
+              const searchable = [title, block.body, block.leaderNotes, question?.leader_notes,
+                question?.supplements ? JSON.stringify(question.supplements) : "",
+                question?.table_config ? JSON.stringify(question.table_config) : "",
+                question?.choiceOptions?.join(" ")].filter(Boolean).join(" ").toLocaleLowerCase();
+              return searchable.includes(query) ? { block, index, title } : null;
+            }).filter((result): result is NonNullable<typeof result> => result !== null);
+            return <div className="mt-2 space-y-2">
+              <p className="text-xs text-slate-600">{matches.length} {language === "ro" ? "rezultate" : "matches"}</p>
+              {matches.length > 0 && <div className="flex max-h-52 flex-col gap-1 overflow-y-auto">
+                {matches.map(result => <button key={result.block.id} type="button" title={result.title} onClick={() => jumpToBlock(result.block.id)}
+                  className="rounded-lg border border-indigo-100 bg-indigo-50 px-3 py-2 text-left text-sm text-indigo-900 hover:bg-indigo-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600">
+                  <span className="font-semibold">{result.index + 1}.</span> {result.title.slice(0, 110)}
+                </button>)}
+              </div>}
+            </div>;
+          })()}
+        </section>}
+        {draft.blocks.length > 0 && <details open className="rounded-xl border border-indigo-100 bg-indigo-50 p-3">
+          <summary id="study-editor-blocks" className="cursor-pointer text-sm font-semibold text-indigo-900">{language === "ro" ? "Cuprins · Salt la bloc" : "Outline · Jump to block"} ({draft.blocks.length})</summary>
           <nav aria-label={language === "ro" ? "Cuprinsul studiului" : "Study outline"} className="mt-3 flex max-h-44 flex-wrap gap-2 overflow-y-auto">
             {draft.blocks.map((item, index) => {
               const question = item.type === "question" ? draft.questions.find(q => q.id === item.id) : null;
               const title = question?.text || item.title || (item.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : item.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : item.type);
-              return <button key={item.id} type="button" onClick={() => document.getElementById(`editor-block-${item.id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })} title={title}
+              return <button key={item.id} type="button" onClick={() => jumpToBlock(item.id)} title={title}
                 className="max-w-full truncate rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-indigo-800 hover:bg-indigo-100">{index + 1}. {title.slice(0, 40)}</button>;
             })}
           </nav>
@@ -624,6 +738,10 @@ export default function HostPage() {
         {draft.blocks.length === 0 && <div className="rounded-xl border border-dashed border-slate-300 bg-white px-5 py-8 text-center">
           <p className="font-medium text-slate-800">{tr("No content blocks yet")}</p>
           <p className="mt-1 text-sm text-slate-500">{tr("Start your study with whichever type you prefer using the buttons below.")}</p>
+        </div>}
+        {draft.blocks.length > 0 && <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setCollapsedIds([])} className="rounded-lg border border-indigo-600 bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{language === "ro" ? "Extinde toate" : "Expand all"}</button>
+          <button type="button" onClick={() => setCollapsedIds(draft.blocks.map(block => block.id))} className="rounded-lg border border-indigo-600 bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{language === "ro" ? "Restrânge toate" : "Collapse all"}</button>
         </div>}
         {draft.blocks.map((block, index) => {
           const q = block.type === "question" ? draft.questions.find(item => item.id === block.id) : undefined;
@@ -640,19 +758,36 @@ export default function HostPage() {
                   onDragStart={event => { dragSourceId.current = block.id; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", block.id); }}
                   onDragEnd={() => { dragSourceId.current = null; setDragOverId(null); }}
                   title={tr("Drag to reorder")} aria-label={tr("Drag to reorder")}
-                  className={`select-none rounded border px-3 py-1 ${saving ? "cursor-not-allowed opacity-40" : "cursor-grab active:cursor-grabbing"}`}>{tr("⠿ Drag")}</span>
-                <button type="button" onClick={() => toggleCollapsed(block.id)} className="rounded border px-3 py-1">{collapsedIds.includes(block.id) ? tr("Expand") : tr("Collapse")}</button>
-                <button type="button" disabled={saving} onClick={() => duplicateBlock(block.id)} className="rounded border px-3 py-1 disabled:opacity-30">{tr("Duplicate")}</button>
-                <button type="button" disabled={saving || index === 0} onClick={() => moveBlock(index, -1)} className="rounded border px-3 py-1 disabled:opacity-30" aria-label={tr("Move up")}>↑</button>
-                <button type="button" disabled={saving || index === draft.blocks.length - 1} onClick={() => moveBlock(index, 1)} className="rounded border px-3 py-1 disabled:opacity-30" aria-label={tr("Move down")}>↓</button>
-                <button type="button" disabled={saving} onClick={() => removeBlock(block.id)} className="rounded border border-red-300 px-3 py-1 text-red-700 disabled:opacity-30">{tr("Remove")}</button>
+                  className={`select-none rounded border px-3 py-2 min-h-11 ${saving ? "cursor-not-allowed opacity-40" : "cursor-grab active:cursor-grabbing"}`}>{tr("⠿ Drag")}</span>
+                <button type="button" onClick={() => toggleCollapsed(block.id)} className="min-h-11 rounded-lg border border-indigo-600 bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{collapsedIds.includes(block.id) ? tr("Expand") : tr("Collapse")}</button>
+                <button type="button" disabled={saving} onClick={() => duplicateBlock(block.id)} className="min-h-11 rounded border px-3 py-2 disabled:opacity-30">{tr("Duplicate")}</button>
+                <button type="button" disabled={saving || index === 0} onClick={() => moveBlock(index, -1)} className="min-h-11 rounded border px-3 py-2 disabled:opacity-30" aria-label={tr("Move up")}>↑</button>
+                <button type="button" disabled={saving || index === draft.blocks.length - 1} onClick={() => moveBlock(index, 1)} className="min-h-11 rounded border px-3 py-2 disabled:opacity-30" aria-label={tr("Move down")}>↓</button>
+                <label className="inline-flex items-center gap-1 min-h-11 rounded border bg-white px-2 py-2 text-xs font-medium text-slate-700">
+                  {language === "ro" ? "Mută la" : "Move to"}
+                  <select aria-label={language === "ro" ? "Poziția blocului" : "Block position"}
+                    value={index + 1} disabled={saving}
+                    onChange={event => moveBlockTo(block.id, Number(event.target.value))}
+                    className="rounded border bg-white p-1 text-sm">
+                    {draft.blocks.map((_, position) => <option key={position} value={position + 1}>{position + 1}</option>)}
+                  </select>
+                </label>
+                <button type="button" disabled={saving} onClick={() => removeBlock(block.id)} className="min-h-11 rounded border border-red-300 px-3 py-2 text-red-700 disabled:opacity-30">{tr("Remove")}</button>
               </div>
             </div>
             {!collapsedIds.includes(block.id) && <div className="space-y-3">
             {q && <>
-              <textarea disabled={saving} value={q.text} onChange={e => updateQuestion(q.id, { text: e.target.value })} placeholder={tr("Enter your discussion question...")} rows={3} className="w-full rounded-lg border border-slate-300 px-4 py-3" />              <QuestionSupplementBuilder value={q.supplements} onChange={value => updateQuestion(q.id, { supplements: value })} disabled={saving} />
+              <textarea disabled={saving} value={q.text} onChange={e => updateQuestion(q.id, { text: e.target.value })} placeholder={tr("Enter your discussion question...")} rows={3} className="w-full rounded-lg border border-slate-300 px-4 py-3" />              <QuestionChoiceEditor value={{ choiceMode: q.choiceMode ?? "text", choiceOptions: q.choiceOptions ?? [], correctAnswers: q.correctAnswers ?? [] }}
+                onChange={change => updateQuestion(q.id, change)} disabled={saving} ro={language === "ro"} />
+              <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <summary className="cursor-pointer text-sm font-medium text-slate-800">{language === "ro" ? "Conținut suplimentar" : "Supplementary content"}</summary>
+                <div className="mt-3"><QuestionSupplementBuilder value={q.supplements} onChange={value => updateQuestion(q.id, { supplements: value })} disabled={saving} /></div>
+              </details>
 
-              <QuestionTableBuilder value={q.table_config} onChange={value => updateQuestion(q.id, { table_config: value })} disabled={saving} />
+              <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <summary className="cursor-pointer text-sm font-medium text-slate-800">{language === "ro" ? "Tabel de completat" : "Fillable table"}</summary>
+                <div className="mt-3"><QuestionTableBuilder value={q.table_config} onChange={value => updateQuestion(q.id, { table_config: value })} disabled={saving} /></div>
+              </details>
               <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <summary className="cursor-pointer select-none text-sm font-medium text-slate-700">{tr("Leader Notes")} <span className="font-normal text-slate-500">{tr("(private · optional)")}</span>{q.leader_notes.trim() && <span className="ml-2 text-xs font-semibold text-indigo-700">{tr("Notes added")}</span>}</summary>
                 <label className="mt-3 block text-sm font-medium" htmlFor={`leader-notes-${q.id}`}>{tr("Notes for this question")}</label>
@@ -705,7 +840,7 @@ export default function HostPage() {
               defaultValue="" key={draft.blocks.map(b => b.id).join(":")}
               onChange={event => {
                 const targetId = event.target.value;
-                if (targetId) document.getElementById(`editor-block-${targetId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                if (targetId) jumpToBlock(targetId);
                 event.target.value = "";
               }}
               className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm text-slate-800">
@@ -716,7 +851,7 @@ export default function HostPage() {
                 return <option key={block.id} value={block.id}>{index + 1}. {title.slice(0, 60)}</option>;
               })}
             </select>
-            <button type="button" className="shrink-0 rounded-lg border border-slate-300 px-2 py-2 text-xs"
+            <button type="button" className="shrink-0 rounded-lg border border-indigo-600 bg-indigo-600 px-2 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-40"
               disabled={draft.blocks.length === 0}
               onClick={() => setCollapsedIds(current => current.length === draft.blocks.length ? [] : draft.blocks.map(b => b.id))}>
               {collapsedIds.length === draft.blocks.length && draft.blocks.length > 0

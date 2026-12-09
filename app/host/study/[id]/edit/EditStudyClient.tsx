@@ -5,12 +5,14 @@ import { useParams, useRouter } from "next/navigation";
 import Link from "next/link";
 import { useLanguage } from "../../../../../components/LanguageProvider";
 import { useEditorTranslation } from "../../../../../components/EditorTranslation";
+import { useStudyHistory } from "../../../../../components/useStudyHistory";
 import PollEditor from "../../../../../components/PollEditor";
 import StudyPreview from "../../../../../components/StudyPreview";
 import { supabase } from "../../../../../lib/supabase";
 import { CURRENT_STUDY_FORMAT, upgradeLegacyDraft, type StudyUpgradeResult } from "../../../../../lib/studyFormat";
 import QuestionTableBuilder, { type QuestionTableConfig, validateQuestionTable, normalizeQuestionTable } from "../../../../../components/QuestionTableBuilder";
 import { PresentationStyleEditor, type PresentationContent } from "../../../../../components/PresentationBlocks";
+import QuestionChoiceEditor, { type ChoiceMode } from "../../../../../components/QuestionChoiceEditor";
 import QuestionSupplementBuilder, { type SupplementItem, validateSupplementItems } from "../../../../../components/QuestionSupplementBuilder";
 
 type StudyQuestion = {
@@ -19,6 +21,9 @@ type StudyQuestion = {
   leader_notes: string;
   table_config: QuestionTableConfig | null;
   supplements: SupplementItem[];
+  choiceMode: ChoiceMode;
+  choiceOptions: string[];
+  correctAnswers: number[];
 };
 type ContentBlock = { id: string; type: "question" | "slide" | "text" | "image" | "poll"; title: string; body: string; imageUrl: string; } & PresentationContent;
 type StudyVersion = { id: string; created_at: string; snapshot: StudyDraft };
@@ -29,17 +34,18 @@ type StudyDraft = {
   passage: string;
   description: string;
   leader_notes: string;
+  introSlide: PresentationContent | null;
   questions: StudyQuestion[];
   blocks: ContentBlock[];
 };
 function emptyQuestion(): StudyQuestion {
-  return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [] };
+  return { id: crypto.randomUUID(), text: "", leader_notes: "", table_config: null, supplements: [], choiceMode: "text", choiceOptions: [], correctAnswers: [] };
 }
 function newBlock(type: ContentBlock["type"], id = crypto.randomUUID()): ContentBlock {
   return { id, type, title: "", body: "", imageUrl: "", pollOptions: type === "poll" ? ["", ""] : undefined };
 }
 function emptyDraft(): StudyDraft {
-  return { title: "", passage: "", description: "", leader_notes: "", questions: [], blocks: [] };
+  return { title: "", passage: "", description: "", leader_notes: "", introSlide: null, questions: [], blocks: [] };
 }
 
 
@@ -146,6 +152,7 @@ export default function EditStudyClient() {
   const [hasSessions, setHasSessions] = useState(false);
   const [originalQuestionIds, setOriginalQuestionIds] = useState<string[]>([]);
   const [collapsedIds, setCollapsedIds] = useState<string[]>([]);
+  const [studySearch, setStudySearch] = useState("");
   const dragSourceId = useRef<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -259,6 +266,26 @@ export default function EditStudyClient() {
   }, [dirty]);
 
   function markChanged() { setDirty(true); setRecoveryStatus("idle"); setMessage(""); }
+  const history = useStudyHistory(draft, setDraft,
+    !saving && !hasSessions && !studyLocked && !futureFormat,
+    () => { markChanged(); });
+
+  // Keep native text-field Undo/Redo intact; shortcuts apply to block/layout changes
+  // only when focus is outside an editable field.
+  useEffect(() => {
+    const onHistoryKey = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "z") return;
+      const target = event.target as HTMLElement | null;
+      if (target?.isContentEditable || target?.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (event.shiftKey ? history.canRedo : history.canUndo) {
+        event.preventDefault();
+        if (event.shiftKey) history.redo(); else history.undo();
+      }
+    };
+    window.addEventListener("keydown", onHistoryKey);
+    return () => window.removeEventListener("keydown", onHistoryKey);
+  }, [history]);
+
   function toggleCollapsed(id: string) {
     setCollapsedIds(old => old.includes(id) ? old.filter(item => item !== id) : [...old, id]);
   }
@@ -314,7 +341,7 @@ export default function EditStudyClient() {
       const upgradeResult = upgrade.data as StudyUpgradeResult;
       setFormatNotice(upgradeResult);
       const [study, questionResult, blockResult, sessionResult] = await Promise.all([
-        supabase.from("studies").select("title,passage,description,leader_notes,is_locked,format_version").eq("id", studyId).single(),
+        supabase.from("studies").select("title,passage,description,leader_notes,intro_slide,is_locked,format_version").eq("id", studyId).single(),
         supabase.from("study_questions").select("id,question_number,question_text,leader_notes,table_config").eq("study_id", studyId).order("question_number"),
         supabase.from("study_content_blocks").select("id,block_type,sort_order,question_id,content").eq("study_id", studyId).order("sort_order"),
         supabase.from("study_sessions").select("id").eq("study_id", studyId).limit(1),
@@ -329,8 +356,18 @@ export default function EditStudyClient() {
         : { data: [], error: null };
       if (!active) return;
       if (itemResult.error) { setMessage(itemResult.error.message); return; }
+      const keysResult = questionIds.length
+        ? await supabase.from("study_question_mc_keys").select("question_id,correct_answers").in("question_id", questionIds)
+        : { data: [], error: null };
+      if (keysResult.error) { setMessage(keysResult.error.message); return; }
+      const correctByQuestion = new Map((keysResult.data ?? []).map(key => [key.question_id, key.correct_answers as number[]]));
+      const answerByQuestion = new Map((blockResult.data ?? []).filter(block => block.block_type === "question" && block.question_id)
+        .map(block => [block.question_id as string, (block.content ?? {}) as Record<string, unknown>]));
       const questions: StudyQuestion[] = questionRows.map(q => ({
         id: q.id, text: q.question_text, leader_notes: q.leader_notes ?? "",
+        choiceMode: (answerByQuestion.get(q.id)?.choiceMode === "single" || answerByQuestion.get(q.id)?.choiceMode === "multiple") ? answerByQuestion.get(q.id)!.choiceMode as ChoiceMode : "text",
+        choiceOptions: Array.isArray(answerByQuestion.get(q.id)?.choiceOptions) ? (answerByQuestion.get(q.id)!.choiceOptions as unknown[]).filter((option): option is string => typeof option === "string") : [],
+        correctAnswers: correctByQuestion.get(q.id) ?? [],
         table_config: q.table_config ?? null,
         supplements: (itemResult.data ?? []).filter(i => i.question_id === q.id).map(i => ({
           id: i.id, localId: i.id, item_type: i.item_type as SupplementItem["item_type"], content: i.content,
@@ -354,6 +391,13 @@ export default function EditStudyClient() {
             italic: content.italic === true,
             backgroundImage: typeof content.backgroundImage === "string" ? content.backgroundImage : "",
             backgroundOverlay: typeof content.backgroundOverlay === "number" ? content.backgroundOverlay : 35,
+            imageX: typeof content.imageX === "number" ? content.imageX : undefined,
+            imageY: typeof content.imageY === "number" ? content.imageY : undefined,
+            imageZoom: typeof content.imageZoom === "number" ? content.imageZoom : undefined,
+            textX: typeof content.textX === "number" ? content.textX : undefined,
+            textY: typeof content.textY === "number" ? content.textY : undefined,
+            textWidth: typeof content.textWidth === "number" ? content.textWidth : undefined,
+            immersive: content.immersive === true,
             leaderNotes: typeof content.leaderNotes === "string" ? content.leaderNotes : "",
             pollOptions: Array.isArray(content.pollOptions) ? content.pollOptions.filter((v): v is string => typeof v === "string") : undefined,
           };
@@ -361,7 +405,7 @@ export default function EditStudyClient() {
         : questionRows.map(q => newBlock("question", q.id));
       setDraft(upgradeLegacyDraft({
         title: study.data.title, passage: study.data.passage ?? "",
-        description: study.data.description ?? "", leader_notes: study.data.leader_notes ?? "",
+        description: study.data.description ?? "", leader_notes: study.data.leader_notes ?? "", introSlide: (study.data.intro_slide ?? null) as PresentationContent | null,
         questions, blocks,
       }));
       setFormatVersion(study.data.format_version ?? 1);
@@ -398,6 +442,10 @@ export default function EditStudyClient() {
     setMessage(language === "ro" ? "Versiunea a fost încărcată. Apasă Salvează pentru a o restaura." : "Version loaded. Click Save to restore it.");
   }
 
+  function updateIntroSlide(change: Partial<PresentationContent>) {
+    setDraft(old => old ? { ...old, introSlide: { ...(old.introSlide ?? {}), ...change } } : old);
+    markChanged();
+  }
   function updateField(field: "title" | "passage" | "description" | "leader_notes", value: string) {
     setDraft(old => old ? { ...old, [field]: value } : old);
     markChanged();
@@ -432,6 +480,24 @@ export default function EditStudyClient() {
     });
     markChanged();
   }
+  function moveBlockTo(id: string, destination: number) {
+    setDraft(old => {
+      if (!old || destination < 1 || destination > old.blocks.length) return old;
+      const blocks = [...old.blocks];
+      const from = blocks.findIndex(block => block.id === id);
+      if (from < 0 || from === destination - 1) return old;
+      const [moved] = blocks.splice(from, 1);
+      blocks.splice(destination - 1, 0, moved);
+      return { ...old, blocks };
+    });
+    markChanged();
+  }
+  function jumpToBlock(id: string) {
+    setCollapsedIds(current => current.filter(value => value !== id));
+    window.requestAnimationFrame(() => window.requestAnimationFrame(() =>
+      document.getElementById(`editor-block-${id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })
+    ));
+  }
   function updateBlock(id: string, change: Partial<ContentBlock>) {
     setDraft(old => old ? { ...old, blocks: old.blocks.map(b => b.id === id ? { ...b, ...change } : b) } : old);
     markChanged();
@@ -452,6 +518,12 @@ export default function EditStudyClient() {
       }
     }
     for (const q of draft.questions) {
+      if ((q.choiceMode ?? "text") !== "text" && ((q.choiceOptions ?? []).length < 2 || (q.choiceOptions ?? []).length > 8 || (q.choiceOptions ?? []).some(option => !option.trim()))) {
+        setMessage(language === "ro" ? "Completează între 2 și 8 variante de răspuns." : "Complete 2–8 answer choices."); return;
+      }
+      if (q.choiceMode === "single" && (q.correctAnswers ?? []).length > 1) {
+        setMessage(language === "ro" ? "Alege cel mult un răspuns corect." : "Choose at most one correct answer."); return;
+      }
       const tableError = validateQuestionTable(q.table_config);
       if (tableError) { setMessage(tableError); return; }
       const supplementError = validateSupplementItems(q.supplements);
@@ -522,16 +594,28 @@ export default function EditStudyClient() {
           }
         }
       }
+      // Correct-answer keys are saved in a leader-only table, NEVER in
+      // study_content_blocks.content (which is sent to participants).
+      for (const q of orderedQuestions) {
+        if (q.choiceMode && q.choiceMode !== "text" && (q.correctAnswers ?? []).length) {
+          const { error: keyError } = await supabase.from("study_question_mc_keys")
+            .upsert({ question_id: q.id, correct_answers: q.correctAnswers }, { onConflict: "question_id" });
+          if (keyError) throw new Error("Could not save answer key: " + keyError.message);
+        } else {
+          const { error: keyError } = await supabase.from("study_question_mc_keys").delete().eq("question_id", q.id);
+          if (keyError) throw new Error("Could not clear answer key: " + keyError.message);
+        }
+      }
       const blockRows = draft.blocks.map((b, sort_order) => ({
         study_id: studyId, block_type: b.type, sort_order,
         question_id: b.type === "question" ? b.id : null,
-        content: b.type === "question" ? {} : { title: b.title.trim(), body: b.body.trim(), imageUrl: b.imageUrl.trim(), background: b.background, textColor: b.textColor, textAlign: b.textAlign, fontSize: b.fontSize, bold: b.bold, italic: b.italic, backgroundImage: b.backgroundImage, backgroundOverlay: b.backgroundOverlay, leaderNotes: b.leaderNotes?.trim() || "", pollOptions: b.type === "poll" ? b.pollOptions?.map(o => o.trim()) : undefined },
+        content: b.type === "question" ? (() => { const q = draft.questions.find(q => q.id === b.id); return { choiceMode: q?.choiceMode ?? "text", choiceOptions: q?.choiceOptions ?? [] }; })() : { title: b.title.trim(), body: b.body.trim(), imageUrl: b.imageUrl.trim(), background: b.background, textColor: b.textColor, textAlign: b.textAlign, fontSize: b.fontSize, bold: b.bold, italic: b.italic, backgroundImage: b.backgroundImage, backgroundOverlay: b.backgroundOverlay, imageX: b.imageX, imageY: b.imageY, imageZoom: b.imageZoom, textX: b.textX, textY: b.textY, textWidth: b.textWidth, immersive: b.immersive, leaderNotes: b.leaderNotes?.trim() || "", pollOptions: b.type === "poll" ? b.pollOptions?.map(o => o.trim()) : undefined },
       }));
       const { error: blockError } = await supabase.from("study_content_blocks").insert(blockRows);
       if (blockError) throw new Error(blockError.message);
       const { error: studyError } = await supabase.from("studies").update({
         title: draft.title.trim(), passage: draft.passage.trim() || null,
-        description: draft.description.trim() || null, leader_notes: draft.leader_notes.trim() || null,
+        description: draft.description.trim() || null, leader_notes: draft.leader_notes.trim() || null, intro_slide: draft.introSlide,
       }).eq("id", studyId);
       if (studyError) throw new Error(studyError.message);
       // Remove the browser backup only after the entire cloud save succeeds.
@@ -558,6 +642,12 @@ export default function EditStudyClient() {
   return <><main className="min-h-screen bg-slate-50 text-slate-900">
     <div className="mx-auto max-w-3xl px-4 pb-36 pt-8 sm:px-6 sm:py-10">
       <h1 className="mb-2 text-3xl font-bold">{tr("Edit Bible Study")}</h1>
+      <div className="sticky top-2 z-40 mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-indigo-300 bg-indigo-50/95 p-2 shadow-md backdrop-blur-sm sm:top-4" role="group" aria-label={language === "ro" ? "Istoricul modificărilor" : "Edit history"}>
+        <button type="button" disabled={!history.canUndo} onClick={history.undo} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600">↶ {language === "ro" ? "Anulează" : "Undo"}</button>
+        <button type="button" disabled={!history.canRedo} onClick={history.redo} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600">↷ {language === "ro" ? "Refă" : "Redo"}</button>
+        <a href="#study-editor-blocks" className="min-h-11 rounded-lg border border-indigo-600 bg-white px-4 py-2 text-sm font-semibold text-indigo-800 sm:hidden">{language === "ro" ? "Salt la blocuri ↓" : "Jump to blocks ↓"}</a>
+        <span className="hidden text-xs text-slate-600 sm:inline">{language === "ro" ? "Istoric doar pentru această sesiune de editare" : "History for this editing session only"}</span>
+      </div>
       {recoveryAvailable && <div className="mb-5 rounded-xl border border-amber-300 bg-amber-50 p-4 text-amber-950">
         <p className="font-semibold">{language === "ro" ? "Copie de recuperare disponibilă" : "Recovery copy available"}</p>
         <p className="mt-1 text-sm">{language === "ro"
@@ -584,13 +674,28 @@ export default function EditStudyClient() {
             <span className="block text-lg font-semibold text-slate-900">{tr("Study Introduction")}</span>
             <span className="mt-1 block truncate text-sm text-slate-500">{draft.title.trim() || "Title, Bible passage, description and leader notes"}</span>
           </span>
-          <span className="shrink-0 text-sm font-medium text-indigo-700 group-open:hidden">{tr("Expand ▾")}</span>
-          <span className="hidden shrink-0 text-sm font-medium text-indigo-700 group-open:inline">{tr("Collapse ▴")}</span>
+          <span className="shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm group-open:hidden">{tr("Expand ▾")}</span>
+          <span className="hidden shrink-0 rounded-lg bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm group-open:inline">{tr("Collapse ▴")}</span>
         </summary>
         <div className="space-y-6 border-t border-slate-200 px-6 py-6">
           <label className="block font-medium">{tr("Study Title")} <span className="text-sm font-normal text-slate-500">{tr("(required)")}</span><input disabled={studyLocked || hasSessions || futureFormat} value={draft.title} onChange={e => updateField("title", e.target.value)} placeholder={tr("e.g. Trusting God in Difficult Times")} className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" /></label>
           <label className="block font-medium">{tr("Bible Passage")} <span className="text-sm font-normal text-slate-500">{tr("(optional · one or more references)")}</span><input disabled={studyLocked || hasSessions || futureFormat} value={draft.passage} onChange={e => updateField("passage", e.target.value)} placeholder={tr("e.g. Psalm 11:1–7, Romans 8:31–39 (or leave blank)")} className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" /></label>
           <label className="block font-medium">{tr("Study Description")}<textarea disabled={studyLocked || hasSessions || futureFormat} value={draft.description} onChange={e => updateField("description", e.target.value)} rows={3} placeholder={tr("What is the main purpose of this study?")} className="mt-2 w-full rounded-lg border border-slate-300 px-4 py-3" /></label>
+          <details className="rounded-xl border border-indigo-200 bg-indigo-50 p-4">
+            <summary className="cursor-pointer font-semibold text-indigo-900">{language === "ro" ? "Slide de bun venit (opțional)" : "Welcome introduction slide (optional)"}</summary>
+            <label className="mt-3 flex items-center gap-2 text-sm font-medium">
+              <input type="checkbox" checked={!!draft.introSlide} disabled={saving || hasSessions || studyLocked || futureFormat}
+                onChange={event => { setDraft(old => old ? { ...old, introSlide: event.target.checked ? { background: "#0f172a", textColor: "#ffffff", textAlign: "center", backgroundOverlay: 35 } : null } : old); markChanged(); }} />
+              {language === "ro" ? "Arată slide-ul de bun venit participanților" : "Show a welcome slide when participants join"}
+            </label>
+            {draft.introSlide && <div className="mt-4 space-y-3">
+              <p className="text-sm text-slate-600">{language === "ro" ? "Titlul, pasajul și descrierea sunt preluate automat din introducerea studiului. Notițele leaderului rămân private." : "Title, passage and description come from the study introduction. Leader notes remain private."}</p>
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.introSlide.showPassage !== false} disabled={saving || hasSessions || studyLocked || futureFormat} onChange={e => updateIntroSlide({ showPassage: e.target.checked })} />{language === "ro" ? "Arată pasajul biblic" : "Show Bible passage"}</label>
+              <label className="flex items-center gap-2 text-sm"><input type="checkbox" checked={draft.introSlide.showDescription !== false} disabled={saving || hasSessions || studyLocked || futureFormat} onChange={e => updateIntroSlide({ showDescription: e.target.checked })} />{language === "ro" ? "Arată descrierea" : "Show description"}</label>
+              <PresentationStyleEditor type="slide" value={{ ...draft.introSlide, title: draft.title, body: [draft.introSlide.showPassage === false ? "" : draft.passage, draft.introSlide.showDescription === false ? "" : draft.description].filter(Boolean).join("\n") }}
+                onChange={updateIntroSlide} disabled={saving || hasSessions || studyLocked || futureFormat} onUploadStateChange={trackUpload} />
+            </div>}
+          </details>
           <details className="rounded-xl border border-slate-200 bg-slate-50 p-4">
             <summary className="cursor-pointer select-none font-medium text-slate-800">{tr("General Leader Notes")} <span className="text-sm font-normal text-slate-500">{tr("(private · optional)")}</span>{draft.leader_notes.trim() && <span className="ml-2 text-xs font-semibold text-indigo-700">{tr("Notes added")}</span>}</summary>
             <label className="mt-4 block text-sm font-medium" htmlFor="general-leader-notes">{tr("Notes for the study leader")}</label>
@@ -619,13 +724,39 @@ export default function EditStudyClient() {
         <h2 className="text-2xl font-semibold">{tr("Study Content")}</h2>
         <p className="text-sm text-amber-800 rounded-lg border border-amber-200 bg-amber-50 p-3">{tr("Drag the ⠿ handle to reorder blocks, or use the ↑ ↓ buttons. Duplicate and collapse blocks to organize longer studies.")}</p>
         {dirty && <p role="status" className="text-sm font-medium text-amber-800">{tr("Unsaved changes — remember to save before leaving.")}</p>}
-        {draft.blocks.length > 0 && <details className="rounded-xl border border-indigo-100 bg-indigo-50 p-3">
-          <summary className="cursor-pointer text-sm font-semibold text-indigo-900">{language === "ro" ? "Cuprins · Salt la bloc" : "Outline · Jump to block"} ({draft.blocks.length})</summary>
+        {draft.blocks.length > 0 && <section className="rounded-xl border border-indigo-200 bg-white p-3 shadow-sm" aria-label={language === "ro" ? "Caută în studiu" : "Search within study"}>
+          <label htmlFor="study-content-search" className="mb-1 block text-sm font-semibold text-slate-800">{language === "ro" ? "Caută în studiu" : "Search within study"}</label>
+          <input id="study-content-search" type="search" value={studySearch} onChange={event => setStudySearch(event.target.value)} placeholder={language === "ro" ? "Caută întrebări, slide-uri, referințe, notițe…" : "Search questions, slides, references, notes…"}
+            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm" />
+          {studySearch.trim() && (() => {
+            const query = studySearch.trim().toLocaleLowerCase();
+            const matches = draft.blocks.map((block, index) => {
+              const question = block.type === "question" ? draft.questions.find(q => q.id === block.id) : null;
+              const title = question?.text || block.title || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type);
+              const searchable = [title, block.body, block.leaderNotes, question?.leader_notes,
+                question?.supplements ? JSON.stringify(question.supplements) : "",
+                question?.table_config ? JSON.stringify(question.table_config) : "",
+                question?.choiceOptions?.join(" ")].filter(Boolean).join(" ").toLocaleLowerCase();
+              return searchable.includes(query) ? { block, index, title } : null;
+            }).filter((result): result is NonNullable<typeof result> => result !== null);
+            return <div className="mt-2 space-y-2">
+              <p className="text-xs text-slate-600">{matches.length} {language === "ro" ? "rezultate" : "matches"}</p>
+              {matches.length > 0 && <div className="flex max-h-52 flex-col gap-1 overflow-y-auto">
+                {matches.map(result => <button key={result.block.id} type="button" title={result.title} onClick={() => jumpToBlock(result.block.id)}
+                  className="rounded-lg border border-indigo-100 bg-indigo-50 px-3 py-2 text-left text-sm text-indigo-900 hover:bg-indigo-100 focus-visible:outline focus-visible:outline-2 focus-visible:outline-indigo-600">
+                  <span className="font-semibold">{result.index + 1}.</span> {result.title.slice(0, 110)}
+                </button>)}
+              </div>}
+            </div>;
+          })()}
+        </section>}
+        {draft.blocks.length > 0 && <details open className="rounded-xl border border-indigo-100 bg-indigo-50 p-3">
+          <summary id="study-editor-blocks" className="cursor-pointer text-sm font-semibold text-indigo-900">{language === "ro" ? "Cuprins · Salt la bloc" : "Outline · Jump to block"} ({draft.blocks.length})</summary>
           <nav aria-label={language === "ro" ? "Cuprinsul studiului" : "Study outline"} className="mt-3 flex max-h-44 flex-wrap gap-2 overflow-y-auto">
             {draft.blocks.map((item, index) => {
               const question = item.type === "question" ? draft.questions.find(q => q.id === item.id) : null;
               const title = question?.text || item.title || (item.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : item.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : item.type);
-              return <button key={item.id} type="button" onClick={() => document.getElementById(`editor-block-${item.id}`)?.scrollIntoView({ behavior: "smooth", block: "start" })} title={title}
+              return <button key={item.id} type="button" onClick={() => jumpToBlock(item.id)} title={title}
                 className="max-w-full truncate rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-indigo-800 hover:bg-indigo-100">{index + 1}. {title.slice(0, 40)}</button>;
             })}
           </nav>
@@ -634,7 +765,11 @@ export default function EditStudyClient() {
         <p className="font-medium text-slate-800">{tr("No content blocks yet")}</p>
         <p className="mt-1 text-sm text-slate-500">{tr("Start your study with whichever type you prefer using the buttons below.")}</p>
       </div>}
-      {draft.blocks.map((block, index) => {
+      {draft.blocks.length > 0 && <div className="flex flex-wrap gap-2">
+          <button type="button" onClick={() => setCollapsedIds([])} className="rounded-lg border border-indigo-600 bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{language === "ro" ? "Extinde toate" : "Expand all"}</button>
+          <button type="button" onClick={() => setCollapsedIds(draft.blocks.map(block => block.id))} className="rounded-lg border border-indigo-600 bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{language === "ro" ? "Restrânge toate" : "Collapse all"}</button>
+        </div>}
+        {draft.blocks.map((block, index) => {
           const q = block.type === "question" ? draft.questions.find(item => item.id === block.id) : undefined;
           const questionNumber = draft.blocks.slice(0, index + 1).filter(item => item.type === "question").length;
           return <div key={block.id} id={`editor-block-${block.id}`}
@@ -649,19 +784,36 @@ export default function EditStudyClient() {
                   onDragStart={event => { dragSourceId.current = block.id; event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", block.id); }}
                   onDragEnd={() => { dragSourceId.current = null; setDragOverId(null); }}
                   title={tr("Drag to reorder")} aria-label={tr("Drag to reorder")}
-                  className={`select-none rounded border px-3 py-1 ${saving || hasSessions ? "cursor-not-allowed opacity-40" : "cursor-grab active:cursor-grabbing"}`}>{tr("⠿ Drag")}</span>
-                <button type="button" onClick={() => toggleCollapsed(block.id)} className="rounded border px-3 py-1">{collapsedIds.includes(block.id) ? tr("Expand") : tr("Collapse")}</button>
-                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat} onClick={() => duplicateBlock(block.id)} className="rounded border px-3 py-1 disabled:opacity-30">{tr("Duplicate")}</button>
-                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat || index === 0} onClick={() => moveBlock(index, -1)} className="rounded border px-3 py-1 disabled:opacity-30" aria-label={tr("Move up")}>↑</button>
-                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat || index === draft.blocks.length - 1} onClick={() => moveBlock(index, 1)} className="rounded border px-3 py-1 disabled:opacity-30" aria-label={tr("Move down")}>↓</button>
-                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat} onClick={() => removeBlock(block.id)} className="rounded border border-red-300 px-3 py-1 text-red-700 disabled:opacity-30">{tr("Remove")}</button>
+                  className={`select-none rounded border px-3 py-2 min-h-11 ${saving || hasSessions ? "cursor-not-allowed opacity-40" : "cursor-grab active:cursor-grabbing"}`}>{tr("⠿ Drag")}</span>
+                <button type="button" onClick={() => toggleCollapsed(block.id)} className="min-h-11 rounded-lg border border-indigo-600 bg-indigo-600 px-3 py-2 text-sm font-semibold text-white shadow-sm hover:bg-indigo-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600">{collapsedIds.includes(block.id) ? tr("Expand") : tr("Collapse")}</button>
+                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat} onClick={() => duplicateBlock(block.id)} className="min-h-11 rounded border px-3 py-2 disabled:opacity-30">{tr("Duplicate")}</button>
+                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat || index === 0} onClick={() => moveBlock(index, -1)} className="min-h-11 rounded border px-3 py-2 disabled:opacity-30" aria-label={tr("Move up")}>↑</button>
+                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat || index === draft.blocks.length - 1} onClick={() => moveBlock(index, 1)} className="min-h-11 rounded border px-3 py-2 disabled:opacity-30" aria-label={tr("Move down")}>↓</button>
+                <label className="inline-flex items-center gap-1 min-h-11 rounded border bg-white px-2 py-2 text-xs font-medium text-slate-700">
+                  {language === "ro" ? "Mută la" : "Move to"}
+                  <select aria-label={language === "ro" ? "Poziția blocului" : "Block position"}
+                    value={index + 1} disabled={saving || hasSessions || studyLocked || futureFormat}
+                    onChange={event => moveBlockTo(block.id, Number(event.target.value))}
+                    className="rounded border bg-white p-1 text-sm">
+                    {draft.blocks.map((_, position) => <option key={position} value={position + 1}>{position + 1}</option>)}
+                  </select>
+                </label>
+                <button type="button" disabled={saving || hasSessions || studyLocked || futureFormat} onClick={() => removeBlock(block.id)} className="min-h-11 rounded border border-red-300 px-3 py-2 text-red-700 disabled:opacity-30">{tr("Remove")}</button>
               </div>
             </div>
             {!collapsedIds.includes(block.id) && <div className="space-y-3">
             {q && <>
-              <textarea disabled={saving || hasSessions || studyLocked || futureFormat} value={q.text} onChange={e => updateQuestion(q.id, { text: e.target.value })} placeholder={tr("Enter your discussion question...")} rows={3} className="w-full rounded-lg border border-slate-300 px-4 py-3" />              <QuestionSupplementBuilder value={q.supplements} onChange={value => updateQuestion(q.id, { supplements: value })} disabled={saving || hasSessions || studyLocked || futureFormat} />
+              <textarea disabled={saving || hasSessions || studyLocked || futureFormat} value={q.text} onChange={e => updateQuestion(q.id, { text: e.target.value })} placeholder={tr("Enter your discussion question...")} rows={3} className="w-full rounded-lg border border-slate-300 px-4 py-3" />              <QuestionChoiceEditor value={{ choiceMode: q.choiceMode ?? "text", choiceOptions: q.choiceOptions ?? [], correctAnswers: q.correctAnswers ?? [] }}
+                onChange={change => updateQuestion(q.id, change)} disabled={saving || hasSessions || studyLocked || futureFormat} ro={language === "ro"} />
+              <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <summary className="cursor-pointer text-sm font-medium text-slate-800">{language === "ro" ? "Conținut suplimentar" : "Supplementary content"}</summary>
+                <div className="mt-3"><QuestionSupplementBuilder value={q.supplements} onChange={value => updateQuestion(q.id, { supplements: value })} disabled={saving || hasSessions || studyLocked || futureFormat} /></div>
+              </details>
 
-              <QuestionTableBuilder value={q.table_config} onChange={value => updateQuestion(q.id, { table_config: value })} disabled={saving || hasSessions || studyLocked || futureFormat} />
+              <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                <summary className="cursor-pointer text-sm font-medium text-slate-800">{language === "ro" ? "Tabel de completat" : "Fillable table"}</summary>
+                <div className="mt-3"><QuestionTableBuilder value={q.table_config} onChange={value => updateQuestion(q.id, { table_config: value })} disabled={saving || hasSessions || studyLocked || futureFormat} /></div>
+              </details>
               <details className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                 <summary className="cursor-pointer select-none text-sm font-medium text-slate-700">{tr("Leader Notes")} <span className="font-normal text-slate-500">{tr("(private · optional)")}</span>{q.leader_notes.trim() && <span className="ml-2 text-xs font-semibold text-indigo-700">{tr("Notes added")}</span>}</summary>
                 <label className="mt-3 block text-sm font-medium" htmlFor={`leader-notes-${q.id}`}>{tr("Notes for this question")}</label>
@@ -714,7 +866,7 @@ export default function EditStudyClient() {
               defaultValue="" key={draft.blocks.map(b => b.id).join(":")}
               onChange={event => {
                 const targetId = event.target.value;
-                if (targetId) document.getElementById(`editor-block-${targetId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+                if (targetId) jumpToBlock(targetId);
                 event.target.value = "";
               }}
               className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2 py-2 text-sm text-slate-800">
@@ -725,7 +877,7 @@ export default function EditStudyClient() {
                 return <option key={block.id} value={block.id}>{index + 1}. {title.slice(0, 60)}</option>;
               })}
             </select>
-            <button type="button" className="shrink-0 rounded-lg border border-slate-300 px-2 py-2 text-xs"
+            <button type="button" className="shrink-0 rounded-lg border border-indigo-600 bg-indigo-600 px-2 py-2 text-xs font-semibold text-white shadow-sm hover:bg-indigo-700 disabled:opacity-40"
               disabled={draft.blocks.length === 0}
               onClick={() => setCollapsedIds(current => current.length === draft.blocks.length ? [] : draft.blocks.map(b => b.id))}>
               {collapsedIds.length === draft.blocks.length && draft.blocks.length > 0
