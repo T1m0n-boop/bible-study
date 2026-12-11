@@ -1,7 +1,8 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { supabase } from "../../../lib/supabase";
 import { useLanguage } from "../../../components/LanguageProvider";
 import LeaderGroupPanel from "../../../components/LeaderGroupPanel";
@@ -28,6 +29,15 @@ type StudyQuestion = {
   question_text: string;
 };
 
+type PreparedSession = {
+  id: string;
+  study_id: string;
+  session_name: string;
+  planned_date: string | null;
+  planned_time: string | null;
+  created_at: string;
+};
+
 type StudySession = {
   id: string;
   study_id: string;
@@ -41,9 +51,15 @@ type StudySession = {
 
 export default function StudyDashboard() {
   const { t, language } = useLanguage();
+  const router = useRouter();
   const [studies, setStudies] = useState<Study[]>([]);
   const [questions, setQuestions] = useState<StudyQuestion[]>([]);
   const [sessions, setSessions] = useState<StudySession[]>([]);
+  const [preparedSessions, setPreparedSessions] = useState<PreparedSession[]>([]);
+  const [preparationDates, setPreparationDates] = useState<Record<string, string>>({});
+  const [preparationTimes, setPreparationTimes] = useState<Record<string, string>>({});
+  const [editingPreparation, setEditingPreparation] = useState<string | null>(null);
+  const [preparationBusy, setPreparationBusy] = useState<string | null>(null);
   const [attendance, setAttendance] = useState<Record<string, { joined: number; online: number } | null>>({});
   const [lockingSession, setLockingSession] = useState<string | null>(null);
   const [lockingStudy, setLockingStudy] = useState<string | null>(null);
@@ -57,6 +73,8 @@ export default function StudyDashboard() {
   const [sessionNames, setSessionNames] = useState<Record<string, string>>({});
   const [creatingSession, setCreatingSession] = useState<string | null>(null);
   const [deletingSession, setDeletingSession] = useState<string | null>(null);
+  const [pendingDeleteSession, setPendingDeleteSession] = useState<StudySession | null>(null);
+  const cancelDeleteRef = useRef<HTMLButtonElement>(null);
   const [studyAction, setStudyAction] = useState<string | null>(null);
   const [trashOpen, setTrashOpen] = useState(false);
   const [studySearch, setStudySearch] = useState("");
@@ -76,7 +94,7 @@ export default function StudyDashboard() {
   } | null>(null);
 
   const loadDashboard = useCallback(async () => {
-    const [studyResult, questionResult, sessionResult] = await Promise.all([
+    const [studyResult, questionResult, sessionResult, preparedResult] = await Promise.all([
       supabase
         .from("studies")
         .select("id, title, passage, description, created_at, is_locked, deleted_at")
@@ -89,12 +107,17 @@ export default function StudyDashboard() {
         .from("study_sessions")
         .select("id, study_id, session_name, join_code, status, current_question, created_at, is_locked")
         .order("created_at", { ascending: false }),
+      supabase
+        .from("prepared_study_sessions")
+        .select("id, study_id, session_name, planned_date, planned_time, created_at")
+        .order("created_at", { ascending: false }),
     ]);
 
     const message =
       studyResult.error?.message ||
       questionResult.error?.message ||
-      sessionResult.error?.message;
+      sessionResult.error?.message ||
+      preparedResult.error?.message;
 
     if (message) {
       setError(message);
@@ -103,6 +126,7 @@ export default function StudyDashboard() {
       setQuestions(questionResult.data ?? []);
       const loadedSessions = (sessionResult.data ?? []) as StudySession[];
       setSessions(loadedSessions);
+      setPreparedSessions((preparedResult.data ?? []) as PreparedSession[]);
       // The leader-only RPC supplies stable registered participant identities,
       // not page views or transient online-presence events.
       void Promise.all(loadedSessions.map(async (item) => {
@@ -208,7 +232,7 @@ export default function StudyDashboard() {
     } finally { setAttendanceExporting(null); }
   }
 
-  async function createSession(studyId: string) {
+  async function createSession(studyId: string, mode: "waiting" | "live" = "live", prepared?: PreparedSession) {
     if (creatingSession) return;
 
     if (questionsForStudy(studyId).length === 0) {
@@ -216,7 +240,7 @@ export default function StudyDashboard() {
       return;
     }
 
-    const name = sessionNames[studyId]?.trim() || t("hostDashboard.defaultSession");
+    const name = prepared?.session_name || `${t("hostDashboard.defaultSession")} — ${new Date().toLocaleDateString(language === "ro" ? "ro-RO" : "en-GB")}`;
     setCreatingSession(studyId);
     setSessionMessage("");
     setCreatedSession(null);
@@ -252,6 +276,19 @@ export default function StudyDashboard() {
           setSessions((previous) => [newSession as StudySession, ...previous]);
           setCreatedSession({ id: newSession.id, studyId, name, code });
           setSessionMessage(t("hostDashboard.createSuccess"));
+          if (prepared) {
+            // The live session has been created successfully. Remove its preparation
+            // record only now; failure to remove it must not block opening the live session.
+            const { error: removeError } = await supabase.from("prepared_study_sessions")
+              .delete().eq("id", prepared.id);
+            if (removeError) {
+              setSessionMessage((language === "ro" ? "Sesiunea a fost creată, dar pregătirea nu a putut fi eliminată: "
+                : "Session created, but the prepared entry could not be removed: ") + removeError.message);
+            } else {
+              setPreparedSessions(old => old.filter(item => item.id !== prepared.id));
+            }
+          }
+          if (mode === "live") router.push(`/host/session/${newSession.id}?start=1`);
           return;
         }
 
@@ -269,6 +306,66 @@ export default function StudyDashboard() {
     } finally {
       setCreatingSession(null);
     }
+  }
+
+  // Preparing is planning only: no study_sessions row or join code exists until Start.
+  async function savePreparation(studyId: string, existing?: PreparedSession) {
+    if (preparationBusy || creatingSession) return;
+    if (questionsForStudy(studyId).length === 0) {
+      setSessionMessage(t("hostDashboard.needQuestion"));
+      return;
+    }
+    const name = sessionNames[studyId]?.trim() ||
+      `${t("hostDashboard.defaultSession")} — ${preparationDates[studyId] || new Date().toLocaleDateString(language === "ro" ? "ro-RO" : "en-GB")}`;
+    const day = preparationDates[studyId] || "";
+    const time = preparationTimes[studyId] || "";
+    if (time && !day) {
+      setSessionMessage(language === "ro" ? "Selectează o dată înainte să alegi ora." : "Choose a date before a time.");
+      return;
+    }
+    if (day && !/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+      setSessionMessage(language === "ro" ? "Data este invalidă." : "Invalid planned date.");
+      return;
+    }
+    setPreparationBusy(studyId);
+    setSessionMessage("");
+    try {
+      const payload = { study_id: studyId, session_name: name, planned_date: day || null, planned_time: time || null };
+      if (existing) {
+        const { data, error: saveError } = await supabase.from("prepared_study_sessions")
+          .update({ session_name: name, planned_date: day || null, planned_time: time || null })
+          .eq("id", existing.id).select("id, study_id, session_name, planned_date, planned_time, created_at").single();
+        if (saveError || !data) throw new Error(saveError?.message || "Could not save preparation");
+        setPreparedSessions(old => old.map(item => item.id === existing.id ? data as PreparedSession : item));
+      } else {
+        const { data, error: saveError } = await supabase.from("prepared_study_sessions")
+          .insert(payload).select("id, study_id, session_name, planned_date, planned_time, created_at").single();
+        if (saveError || !data) throw new Error(saveError?.message || "Could not prepare session");
+        setPreparedSessions(old => [data as PreparedSession, ...old]);
+      }
+      setExpandedSessionForm(null);
+      setEditingPreparation(null);
+      setSessionMessage(language === "ro" ? "Sesiunea a fost pregătită. O poți începe din lista de sesiuni." : "Session prepared. Start it from the session list.");
+    } catch (caught) {
+      setSessionMessage(caught instanceof Error ? caught.message : "Unable to save prepared session");
+    } finally { setPreparationBusy(null); }
+  }
+
+  function editPreparation(item: PreparedSession) {
+    setSessionNames(old => ({ ...old, [item.study_id]: item.session_name }));
+    setPreparationDates(old => ({ ...old, [item.study_id]: item.planned_date || "" }));
+    setPreparationTimes(old => ({ ...old, [item.study_id]: item.planned_time ? item.planned_time.slice(0,5) : "" }));
+    setEditingPreparation(item.id);
+    setExpandedSessionForm(item.study_id);
+  }
+
+  async function removePreparation(item: PreparedSession) {
+    if (preparationBusy || creatingSession) return;
+    setPreparationBusy(item.study_id);
+    const { error: removeError } = await supabase.from("prepared_study_sessions").delete().eq("id", item.id);
+    if (removeError) setSessionMessage(removeError.message);
+    else setPreparedSessions(old => old.filter(v => v.id !== item.id));
+    setPreparationBusy(null);
   }
 
   async function duplicateStudy(study: Study) {
@@ -370,6 +467,43 @@ export default function StudyDashboard() {
     setLockingSession(null);
   }
 
+  useEffect(() => {
+    if (!pendingDeleteSession) return;
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    cancelDeleteRef.current?.focus();
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !deletingSession) {
+        event.preventDefault();
+        setPendingDeleteSession(null);
+      }
+      if (event.key === "Tab") {
+        // Keep keyboard focus inside the confirmation while it is visible.
+        const dialog = document.getElementById("session-delete-confirmation");
+        if (!dialog) return;
+        const controls = Array.from(dialog.querySelectorAll<HTMLButtonElement>("button:not(:disabled)"));
+        if (!controls.length) return;
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault(); last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault(); first.focus();
+        }
+      }
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => { document.removeEventListener("keydown", onKeyDown); previousFocus?.focus(); };
+  }, [pendingDeleteSession, deletingSession]);
+
+  function requestDeleteSession(savedSession: StudySession) {
+    if (savedSession.is_locked) {
+      setSessionMessage(language === "ro" ? "Deblochează sesiunea înainte de ștergere." : "Unlock the session before deleting it.");
+      return;
+    }
+    if (deletingSession || creatingSession) return;
+    setPendingDeleteSession(savedSession);
+  }
+
   async function deleteSession(savedSession: StudySession) {
     if (savedSession.is_locked) {
       setSessionMessage(language === "ro" ? "Deblochează sesiunea înainte de ștergere." : "Unlock the session before deleting it.");
@@ -378,11 +512,6 @@ export default function StudyDashboard() {
     if (deletingSession || creatingSession) return;
 
     const sessionName = savedSession.session_name || t("hostDashboard.defaultSession");
-    const confirmed = window.confirm(
-      `${t("hostDashboard.confirmSessionPrefix")} "${sessionName}" (${savedSession.join_code})?\n\n${t("hostDashboard.confirmSessionSuffix")}`
-    );
-    if (!confirmed) return;
-
     setDeletingSession(savedSession.id);
     setSessionMessage("");
 
@@ -412,6 +541,7 @@ export default function StudyDashboard() {
       setSessionMessage(t("hostDashboard.deleteUnexpected"));
     } finally {
       setDeletingSession(null);
+      setPendingDeleteSession(null);
     }
   }
 
@@ -422,6 +552,41 @@ export default function StudyDashboard() {
 
   return (
     <main className="min-h-screen bg-slate-50 text-slate-900">
+      {pendingDeleteSession && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-950/70 p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget && !deletingSession) setPendingDeleteSession(null);
+          }}>
+          <section id="session-delete-confirmation" role="alertdialog" aria-modal="true"
+            aria-labelledby="delete-session-heading" aria-describedby="delete-session-description"
+            className="w-full max-w-md rounded-2xl border border-red-200 bg-white p-5 shadow-2xl sm:p-6">
+            <h2 id="delete-session-heading" className="text-xl font-bold text-slate-900">
+              {language === "ro" ? "Ștergi această sesiune?" : "Delete this session?"}
+            </h2>
+            <p className="mt-3 break-words font-semibold text-slate-800">
+              {pendingDeleteSession.session_name || t("hostDashboard.defaultSession")}
+            </p>
+            <p className="mt-1 text-sm text-slate-600">
+              {language === "ro" ? "Cod de acces" : "Join code"}: <strong>{pendingDeleteSession.join_code}</strong>
+            </p>
+            <p id="delete-session-description" className="mt-4 text-sm leading-relaxed text-red-800">
+              {t("hostDashboard.confirmSessionSuffix")}
+            </p>
+            <div className="mt-6 flex flex-wrap justify-end gap-3">
+              <button ref={cancelDeleteRef} type="button" disabled={!!deletingSession}
+                onClick={() => setPendingDeleteSession(null)}
+                className="min-h-11 rounded-lg border border-slate-300 px-5 py-2 font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50">
+                {language === "ro" ? "Anulează" : "Cancel"}
+              </button>
+              <button type="button" disabled={!!deletingSession || pendingDeleteSession.is_locked}
+                onClick={() => { if (pendingDeleteSession) void deleteSession(pendingDeleteSession); }}
+                className="min-h-11 rounded-lg bg-red-700 px-5 py-2 font-semibold text-white hover:bg-red-800 disabled:opacity-50">
+                {deletingSession ? t("hostDashboard.deleting") : (language === "ro" ? "Șterge sesiunea" : "Delete session")}
+              </button>
+            </div>
+          </section>
+        </div>
+      )}
       <section className="mx-auto mt-5 max-w-5xl rounded-xl border border-indigo-200 bg-white p-4 shadow-sm sm:px-6">
         <h2 className="font-semibold">{language === "ro" ? "Profil de leader · distribuirea studiilor" : "Leader profile · study sharing"}</h2>
         <p className="mt-1 text-sm text-slate-600">{language === "ro" ? "Alege un nume unic. Alți leaderi îți pot trimite copii ale studiilor, fără sesiuni sau notițele participanților." : "Choose a unique name. Other leaders can share study copies with you, without sessions or participant notes."}</p>
@@ -496,6 +661,7 @@ export default function StudyDashboard() {
             {matchingStudies.map((study) => {
               const studyQuestions = questionsForStudy(study.id);
               const studySessions = sessionsForStudy(study.id);
+              const studyPreparations = preparedSessions.filter(item => item.study_id === study.id);
               const expanded = expandedStudy === study.id;
 
               return (
@@ -507,7 +673,7 @@ export default function StudyDashboard() {
                     onClick={() => setOpenStudies(current => current.includes(study.id) ? current.filter(id => id !== study.id) : [...current, study.id])}>
                     <span className="min-w-0"><span className="block break-words text-xl font-semibold">{study.is_locked ? "🔒 " : ""}{study.title}</span>
                       {study.passage && <span className="mt-1 block text-indigo-700">{study.passage}</span>}
-                      <span className="mt-2 block text-sm text-slate-500">{studyQuestions.length} {t("hostDashboard.discussionQuestions")} · {studySessions.length} {t("hostDashboard.savedSessions").toLowerCase()}</span></span>
+                      <span className="mt-2 block text-sm text-slate-500">{studyQuestions.length} {t("hostDashboard.discussionQuestions")} · {studySessions.length + studyPreparations.length} {t("hostDashboard.savedSessions").toLowerCase()}</span></span>
                     <span aria-hidden="true" className="shrink-0 text-slate-600">{openStudies.includes(study.id) ? "▴" : "▾"}</span>
                   </button>
                   <div id={`study-controls-${study.id}`} hidden={!openStudies.includes(study.id)}>
@@ -559,76 +725,61 @@ export default function StudyDashboard() {
                     </div>
                   )}
 
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setExpandedSessionForm(expandedSessionForm === study.id ? null : study.id)
-                    }
-                    aria-expanded={expandedSessionForm === study.id}
-                    aria-controls={`session-form-${study.id}`}
-                    className="mt-4 ml-3 rounded-lg bg-emerald-600 px-4 py-2 font-medium text-white hover:bg-emerald-700"
-                  >
-                    {expandedSessionForm === study.id ? t("hostDashboard.hideForm") : t("hostDashboard.startSession")}
-                  </button>
-
-                  {expandedSessionForm === study.id && (
-                  <section id={`session-form-${study.id}`} className="mt-6 rounded-xl border border-slate-200 bg-slate-50 p-4">
-                    <h3 className="font-semibold">{t("hostDashboard.startLive")}</h3>
-                    <p className="mt-1 text-sm text-slate-600">
-                      {t("hostDashboard.createDescription")}
-                    </p>
-                    <label
-                      htmlFor={`session-name-${study.id}`}
-                      className="mt-4 block text-sm font-medium"
-                    >
-                      {t("hostDashboard.sessionName")}
-                    </label>
-                    <input
-                      id={`session-name-${study.id}`}
-                      type="text"
-                      value={sessionNames[study.id] ?? ""}
-                      onChange={(event) =>
-                        setSessionNames((previous) => ({
-                          ...previous,
-                          [study.id]: event.target.value,
-                        }))
-                      }
-                      placeholder={t("hostDashboard.nameExample")}
-                      className="mt-2 w-full rounded-lg border border-slate-300 bg-white px-4 py-3"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => createSession(study.id)}
-                      disabled={creatingSession !== null}
-                      className="mt-4 rounded-lg bg-emerald-600 px-5 py-3 font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-                    >
-                      {creatingSession === study.id ? t("hostDashboard.creating") : t("hostDashboard.startSession")}
+                  <div data-quick-launch="v2" className="mt-4 flex flex-wrap gap-2">
+                    <button type="button" disabled={creatingSession !== null || preparationBusy !== null}
+                      onClick={() => void createSession(study.id, "live")}
+                      className="min-h-11 rounded-lg bg-emerald-700 px-4 py-2 font-semibold text-white disabled:opacity-40">
+                      {creatingSession === study.id ? t("hostDashboard.creating") : language === "ro" ? "▶ Pornire rapidă" : "▶ Quick Start"}
                     </button>
-
-                    {createdSession?.studyId === study.id && (
-                      <div role="status" className="mt-4 rounded-lg border border-emerald-200 bg-white p-4">
-                        <p className="font-semibold text-emerald-800">{t("hostDashboard.sessionCreated")}</p>
-                        <p className="mt-2 text-sm text-slate-600">{createdSession.name}</p>
-                        <p className="mt-3 text-sm text-slate-600">{t("hostDashboard.joiningCode")}</p>
-                        <p className="text-2xl font-bold tracking-widest text-indigo-700">
-                          {createdSession.code}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => void navigator.clipboard.writeText(createdSession.code)}
-                          className="mt-3 text-sm font-medium text-indigo-700 hover:underline"
-                        >
-                          {t("hostDashboard.copyJoiningCode")}
-                        </button>
-                        <Link
-                          href={`/host/session/${createdSession.id}`}
-                          className="mt-4 block w-fit rounded-lg bg-indigo-600 px-5 py-3 font-medium text-white hover:bg-indigo-700"
-                        >
-                          {t("hostDashboard.openControls")}
-                        </Link>
+                    <button type="button" disabled={creatingSession !== null || preparationBusy !== null}
+                      onClick={() => {
+                        if (expandedSessionForm === study.id) { setExpandedSessionForm(null); setEditingPreparation(null); }
+                        else { setEditingPreparation(null); setSessionNames(old => ({ ...old, [study.id]: "" }));
+                          setPreparationDates(old => ({ ...old, [study.id]: "" }));
+                          setPreparationTimes(old => ({ ...old, [study.id]: "" }));
+                          setExpandedSessionForm(study.id); }
+                      }}
+                      aria-expanded={expandedSessionForm === study.id}
+                      className="min-h-11 rounded-lg border border-emerald-700 px-4 py-2 font-semibold text-emerald-800 disabled:opacity-40">
+                      {language === "ro" ? "Pregătește sesiunea" : "Prepare Session"}
+                    </button>
+                  </div>
+                  {expandedSessionForm === study.id && (
+                    <section id={`session-form-${study.id}`} className="mt-4 space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
+                      <h3 className="font-semibold">{editingPreparation ? (language === "ro" ? "Modifică sesiunea pregătită" : "Edit prepared session")
+                        : (language === "ro" ? "Pregătește o sesiune" : "Prepare a session")}</h3>
+                      <p className="text-sm text-slate-600">{language === "ro" ? "Alege numele și data. Codul de acces va fi generat când începi sesiunea. Data nu pornește automat studiul."
+                        : "Choose a name and planned date. A join code is generated when you start. The date does not start the study automatically."}</p>
+                      <label className="block text-sm font-medium">{language === "ro" ? "Numele sesiunii (opțional)" : "Session name (optional)"}
+                        <input type="text" maxLength={120} value={sessionNames[study.id] ?? ""}
+                          onChange={event => setSessionNames(old => ({ ...old, [study.id]: event.target.value }))}
+                          placeholder={t("hostDashboard.nameExample")}
+                          className="mt-1 w-full rounded-lg border bg-white px-3 py-3" />
+                      </label>
+                      <div className="grid gap-3 sm:grid-cols-2">
+                        <label className="block text-sm font-medium">{language === "ro" ? "Data planificată (opțional)" : "Planned date (optional)"}
+                          <input type="date" value={preparationDates[study.id] ?? ""}
+                            onChange={event => setPreparationDates(old => ({ ...old, [study.id]: event.target.value }))}
+                            className="mt-1 w-full rounded-lg border bg-white px-3 py-3" />
+                        </label>
+                        <label className="block text-sm font-medium">{language === "ro" ? "Ora planificată (opțional)" : "Planned time (optional)"}
+                          <input type="time" value={preparationTimes[study.id] ?? ""}
+                            onChange={event => setPreparationTimes(old => ({ ...old, [study.id]: event.target.value }))}
+                            className="mt-1 w-full rounded-lg border bg-white px-3 py-3" />
+                        </label>
                       </div>
-                    )}
-                  </section>
+                      <div className="flex flex-wrap gap-2">
+                        <button type="button" disabled={preparationBusy !== null || creatingSession !== null}
+                          onClick={() => void savePreparation(study.id, studyPreparations.find(item => item.id === editingPreparation))}
+                          className="min-h-11 rounded-lg bg-emerald-700 px-4 py-2 font-semibold text-white disabled:opacity-40">
+                          {preparationBusy === study.id ? "…" : language === "ro" ? "Salvează pregătirea" : "Save Prepared Session"}
+                        </button>
+                        <button type="button" className="rounded-lg border border-slate-300 px-4 py-2"
+                          onClick={() => { setExpandedSessionForm(null); setEditingPreparation(null); }}>
+                          {language === "ro" ? "Anulează" : "Cancel"}
+                        </button>
+                      </div>
+                    </section>
                   )}
 
                   <section className="mt-6">
@@ -637,12 +788,45 @@ export default function StudyDashboard() {
                       aria-controls={`saved-sessions-${study.id}`}
                       onClick={() => setExpandedSessions(old => old.includes(study.id) ? old.filter(id => id !== study.id) : [...old, study.id])}
                       className="flex w-full items-center justify-between rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-left font-semibold hover:bg-slate-100">
-                      <span>{t("hostDashboard.savedSessions")} ({studySessions.length})</span>
+                      <span>{t("hostDashboard.savedSessions")} ({studySessions.length + studyPreparations.length})</span>
                       <span aria-hidden="true">{expandedSessions.includes(study.id) ? "▴" : "▾"}</span>
                     </button>
                     <div id={`saved-sessions-${study.id}`} hidden={!expandedSessions.includes(study.id)}>
+                    {studyPreparations.length > 0 && (
+                      <div className="mt-3 space-y-3">
+                        {studyPreparations.map(item => (
+                          <div key={item.id} className="rounded-xl border border-emerald-200 bg-emerald-50 p-4">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <p className="font-semibold">{item.session_name}</p>
+                              <span className="rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-900">{language === "ro" ? "Pregătită" : "Prepared"}</span>
+                            </div>
+                            {item.planned_date && <p className="mt-2 text-sm text-slate-700">
+                              {language === "ro" ? "Planificată" : "Planned"}: {item.planned_date}{item.planned_time ? ` · ${item.planned_time.slice(0,5)}` : ""}
+                            </p>}
+                            <p className="mt-1 text-xs text-slate-500">{language === "ro" ? "Codul de acces va fi generat la pornire." : "The join code will be generated when you start."}</p>
+                            <div className="mt-3 flex flex-wrap gap-2">
+                              <button type="button" disabled={creatingSession !== null || preparationBusy !== null}
+                                onClick={() => void createSession(study.id, "live", item)}
+                                className="min-h-10 rounded-lg bg-emerald-700 px-3 py-2 font-semibold text-white disabled:opacity-40">
+                                {language === "ro" ? "▶ Începe sesiunea" : "▶ Start Session"}
+                              </button>
+                              <button type="button" disabled={creatingSession !== null || preparationBusy !== null}
+                                onClick={() => editPreparation(item)}
+                                className="min-h-10 rounded-lg border border-emerald-600 px-3 py-2 font-medium text-emerald-900 disabled:opacity-40">
+                                {language === "ro" ? "Modifică detaliile" : "Edit details"}
+                              </button>
+                              <button type="button" disabled={creatingSession !== null || preparationBusy !== null}
+                                onClick={() => void removePreparation(item)}
+                                className="min-h-10 rounded-lg border border-red-300 px-3 py-2 font-medium text-red-700 disabled:opacity-40">
+                                {language === "ro" ? "Șterge pregătirea" : "Remove preparation"}
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                     {studySessions.length === 0 ? (
-                      <p className="mt-3 text-sm text-slate-500">
+                      studyPreparations.length > 0 ? null : <p className="mt-3 text-sm text-slate-500">
                         {t("hostDashboard.noSessions")}
                       </p>
                     ) : (
@@ -714,7 +898,7 @@ export default function StudyDashboard() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => void deleteSession(savedSession)}
+                                onClick={() => requestDeleteSession(savedSession)}
                                 disabled={deletingSession !== null || creatingSession !== null || savedSession.is_locked}
                                 className="text-sm font-medium text-red-600 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
                               >

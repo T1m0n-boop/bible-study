@@ -311,7 +311,7 @@ function ParticipantStudyContent() {
         setCurrentBlock(contentData?.current_block ?? 0);
       }
       // This RPC returns only public-facing presentation fields, never leader notes.
-      const { data: welcomeData, error: welcomeError } = await supabase.rpc("get_session_welcome", { p_join_code: code });
+      const { data: welcomeData, error: welcomeError } = await supabase.rpc("get_session_intro_for_presentation", { p_join_code: code });
       if (!welcomeError && active) setWelcomeSlide(welcomeData as PresentationContent | null);
       const result = data as ParticipantSession;
       sessionRef.current = result;
@@ -447,7 +447,15 @@ function ParticipantStudyContent() {
   // The API must return only blocks the session has already presented.
   // In particular, the SQL function must retain the highest-ever revealed position
   // when the leader steps backwards (see accompanying SQL instructions).
-  const availableBlocks = [...presentedBlocks].sort((a, b) => a.position - b.position);
+  const introductionBlock: PresentedBlock | null = welcomeSlide && session && session.status !== "waiting" ? {
+    id: "bible-study-intro-slide", type: "slide", position: 0, question_id: null,
+    content: { ...welcomeSlide, immersive: welcomeSlide.immersive !== false,
+      title: welcomeSlide.title || session.study_title,
+      body: welcomeSlide.body || [welcomeSlide.showPassage === false ? "" : session.passage,
+        welcomeSlide.showDescription === false ? "" : session.description].filter(Boolean).join("\n"),
+    },
+  } : null;
+  const availableBlocks = [ ...(introductionBlock ? [introductionBlock] : []), ...presentedBlocks ].sort((a, b) => a.position - b.position);
   const leaderPosition = availableBlocks.some(block => block.position === currentBlock)
     ? currentBlock : null;
   const activePosition = followingLeader && leaderPosition !== null
@@ -456,7 +464,7 @@ function ParticipantStudyContent() {
   const activeIndex = availableBlocks.findIndex(block => block.position === activePosition);
   const firstFollowScrollRef = useRef("");
   useEffect(() => {
-    if (!session || session.status !== "live" || !followingLeader || !leaderPosition || !availableBlocks.length) return;
+    if (!session || session.status !== "live" || !followingLeader || leaderPosition === null || !availableBlocks.length) return;
     if (firstFollowScrollRef.current === session.session_id) return;
     firstFollowScrollRef.current = session.session_id;
     const frame = requestAnimationFrame(() => document.getElementById(`block-${leaderPosition}`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
@@ -487,7 +495,7 @@ function ParticipantStudyContent() {
     let other = 0;
     return availableBlocks.map(block => ({
       ...block,
-      shortcut: block.type === "question"
+      shortcut: block.position === 0 ? (language === "ro" ? "Intro" : "Intro") : block.type === "question"
         ? `Q${session?.questions.find(q => q.id === block.question_id)?.number ?? ++question}`
         : `B${++other}`,
     }));

@@ -2,7 +2,7 @@
 
 import LeaderMCResults from "../../../../components/LeaderMCResults";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
 import { supabase } from "../../../../lib/supabase";
@@ -20,7 +20,7 @@ type Session = {
   current_block: number;
 };
 
-type Study = { title: string; passage: string | null; leader_notes: string | null };
+type Study = { title: string; passage: string | null; leader_notes: string | null; intro_slide: PresentationContent | null };
 type Question = { id: string; question_number: number; question_text: string; leader_notes: string | null };
 type SupplementItem = {
   id: string;
@@ -59,9 +59,12 @@ export default function SessionControlClient() {
   const [skippedPositions, setSkippedPositions] = useState<number[]>([]);
   const [notesOpen, setNotesOpen] = useState(false);
   const [presenterMode, setPresenterMode] = useState(false);
+  const [copyCodeStatus, setCopyCodeStatus] = useState<"idle" | "copied" | "error">("idle");
+  const quickStartHandled = useRef(false);
   const [participants, setParticipants] = useState<ParticipantStatus[]>([]);
   const [supplements, setSupplements] = useState<SupplementItem[]>([]);
   const [supplementError, setSupplementError] = useState("");
+  const [expandedSupplementQuestion, setExpandedSupplementQuestion] = useState<string | null>(null);
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -139,7 +142,7 @@ export default function SessionControlClient() {
 
       const { data: studyData, error: studyError } = await supabase
         .from("studies")
-        .select("title, passage, leader_notes")
+        .select("title, passage, leader_notes, intro_slide")
         .eq("id", sessionData.study_id)
         .single();
       if (!active) return;
@@ -224,11 +227,25 @@ export default function SessionControlClient() {
       setError(updateError?.message ?? t("hostSession.updateFailed"));
     } else {
       setSession(data as Session);
-      if (updates.status === "live") setPresenterMode(true);
+      if (updates.status === "live") {
+        setPresenterMode(true);
+        if (typeof window !== "undefined" && new URLSearchParams(window.location.search).get("start") === "1") window.history.replaceState(window.history.state, "", window.location.pathname);
+      }
       void loadParticipants();
     }
     setSaving(false);
   }
+
+  useEffect(() => {
+    if (!session || loading || quickStartHandled.current || typeof window === "undefined") return;
+    if (new URLSearchParams(window.location.search).get("start") !== "1") return;
+    quickStartHandled.current = true;
+    if (session.status === "waiting") void updateSession({ status: "live" });
+    else if (session.status === "live") {
+      setPresenterMode(true);
+      window.history.replaceState(window.history.state, "", window.location.pathname);
+    }
+  }, [session?.id, loading]);
 
   const jumpToBlock = useCallback(async (next: number) => {
     if (!session || saving || session.status !== "live") return;
@@ -345,7 +362,30 @@ export default function SessionControlClient() {
             <header className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-slate-900 p-4">
               <div className="min-w-0">
                 <h2 className="text-xl font-bold">{study.title}</h2>
-                <p className="mt-1 text-sm text-slate-300">{session.session_name || study.title} · {language === "ro" ? "Cod" : "Code"}: {session.join_code} · {blockPosition}/{blocks.length}</p>
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-300">
+                  <span>{session.session_name || study.title} · {language === "ro" ? "Cod" : "Code"}:</span>
+                  <button
+                    data-copy-presenter-code="v1"
+                    type="button"
+                    title={language === "ro" ? "Copiază codul" : "Copy join code"}
+                    aria-label={language === "ro" ? "Copiază codul de acces" : "Copy join code"}
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(session.join_code);
+                        setCopyCodeStatus("copied");
+                      } catch {
+                        setCopyCodeStatus("error");
+                      }
+                    }}
+                    className="inline-flex min-h-8 items-center gap-1 rounded-md border border-slate-500 bg-slate-800 px-2 py-1 font-semibold tracking-wider text-white hover:border-indigo-300 hover:bg-slate-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-300"
+                  >
+                    <span>{session.join_code}</span><span aria-hidden="true">⧉</span>
+                  </button>
+                  <span role="status" className={copyCodeStatus === "error" ? "text-amber-300" : "text-emerald-300"}>
+                    {copyCodeStatus === "copied" ? (language === "ro" ? "Copiat!" : "Copied!") : copyCodeStatus === "error" ? (language === "ro" ? "Copiere eșuată" : "Copy failed") : ""}
+                  </span>
+                  <span>· {blockPosition}/{blocks.length}</span>
+                </div>
                 <div className="mt-3 h-2 max-w-md overflow-hidden rounded-full bg-slate-700" role="progressbar" aria-label={language === "ro" ? "Progresul prezentării" : "Presentation progress"} aria-valuenow={blockPosition} aria-valuemin={0} aria-valuemax={Math.max(1, blocks.length)}>
                   <div className="h-full rounded-full bg-indigo-400 transition-all" style={{ width: `${progressPercent}%` }} />
                 </div>
@@ -360,14 +400,17 @@ export default function SessionControlClient() {
                 <p className="mb-3 shrink-0 text-sm font-bold text-indigo-700">{activeBlock ? blockLabel(activeBlock) : (language === "ro" ? "Înainte de primul bloc" : "Before the first block")}</p>
                 <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 {activeBlock ? (activeIsQuestion ? (
-                  <div className="flex min-h-full flex-col justify-center gap-4" data-presenter-supplements="inline-v1">
-  <div className="flex min-h-[160px] items-center justify-center whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
+                  <div className="flex h-full min-h-0 flex-col gap-3" data-presenter-supplements="inline-v2">
+  <div className="flex min-h-[90px] min-w-0 flex-1 items-center justify-center overflow-y-auto whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
   {supplements.some(item => item.question_id === activeBlock.question_id) && (
-    <details key={activeBlock.id} className="rounded-lg border border-indigo-200 bg-indigo-50 text-slate-900">
-      <summary className="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-indigo-900">
-        {language === "ro" ? "Materiale suplimentare" : "Supplementary content"} ({supplements.filter(item => item.question_id === activeBlock.question_id).length})
-      </summary>
-      <div className="space-y-3 border-t border-indigo-200 p-3">
+    <div data-supplement-panel="v2" className="flex max-h-[60%] min-h-0 shrink-0 flex-col overflow-hidden rounded-lg border border-indigo-200 bg-indigo-50 text-slate-900">
+      <button type="button" aria-expanded={expandedSupplementQuestion === activeBlock.id}
+        onClick={() => setExpandedSupplementQuestion(current => current === activeBlock.id ? null : activeBlock.id)}
+        className="flex min-h-11 shrink-0 items-center justify-between px-4 py-3 text-left text-sm font-semibold text-indigo-900">
+        <span>{language === "ro" ? "Materiale suplimentare" : "Supplementary content"} ({supplements.filter(item => item.question_id === activeBlock.question_id).length})</span>
+        <span aria-hidden="true">{expandedSupplementQuestion === activeBlock.id ? "▲" : "▼"}</span>
+      </button>
+      {expandedSupplementQuestion === activeBlock.id && <div className="min-h-0 flex-1 space-y-3 overflow-y-auto border-t border-indigo-200 p-3">
         {supplements.filter(item => item.question_id === activeBlock.question_id).map(item => (
           <div key={item.id} className="rounded-lg border border-slate-200 bg-white p-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -384,14 +427,14 @@ export default function SessionControlClient() {
             </button>
           </div>
         ))}
-      </div>
-    </details>
+      </div>}
+    </div>
   )}
   {supplementError && <p role="alert" className="text-sm font-medium text-red-700">{supplementError}</p>}
 </div>
                 ) : (
                   <div className="my-auto w-full"><PresentationPreview content={activeBlock.content ?? {}} type={activeBlock.block_type === "poll" || activeBlock.block_type === "question" ? "slide" : activeBlock.block_type} compact /></div>
-                )) : <p>{language === "ro" ? "Începe prezentarea pentru a afișa primul bloc." : "Start presenting to show the first block."}</p>}
+                )) : study.intro_slide ? <div data-intro-first-slide="v1" className="my-auto w-full"><PresentationPreview type="slide" compact content={{...study.intro_slide, title: study.intro_slide.title || study.title, body: study.intro_slide.body || [study.intro_slide.showPassage === false ? "" : study.passage, study.intro_slide.showDescription === false ? "" : ""].filter(Boolean).join("\n")}} /></div> : <p>{language === "ro" ? "Începe prezentarea pentru a afișa primul bloc." : "Start presenting to show the first block."}</p>}
                 </div>
                 <div className="mt-5 flex shrink-0 flex-wrap gap-2 border-t border-slate-200 pt-4">
                   {session.status === "waiting" && <button type="button" disabled={saving} onClick={() => void updateSession({ status: "live" })} className="min-h-11 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white disabled:opacity-40">{language === "ro" ? "Începe studiul" : "Start study"}</button>}
@@ -426,6 +469,12 @@ export default function SessionControlClient() {
                 <details className="rounded-xl bg-slate-900 p-4">
                   <summary className="cursor-pointer font-semibold">{language === "ro" ? "☷ Cuprinsul prezentării" : "☷ Presentation overview"} ({blocks.length})</summary>
                   <div className="mt-3 grid max-h-[50dvh] gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
+                    {study.intro_slide && <button type="button" onClick={() => void jumpToBlock(0)} disabled={saving || session.status !== "live"}
+                      aria-current={blockPosition === 0 ? "step" : undefined}
+                      className={`rounded-lg border px-3 py-2 text-left text-sm disabled:opacity-40 ${blockPosition === 0 ? "border-indigo-400 bg-indigo-950" : "border-slate-700 hover:bg-slate-800"}`}>
+                      <strong>{language === "ro" ? "Introducere" : "Introduction"}</strong><span className="mt-1 block truncate text-slate-300">{study.title}</span>
+                    </button>}
+
                     {blocks.map((block, index) => {
                       const position = index + 1;
                       const text = block.block_type === "question" ? questions.find(q => q.id === block.question_id)?.question_text : (block.block_type === "slide" ? (block.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || block.content?.title?.trim() || block.content?.body?.trim() || (block.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (block.content?.title || block.content?.body));
