@@ -360,7 +360,35 @@ export default function SessionControlClient() {
                 <p className="mb-3 shrink-0 text-sm font-bold text-indigo-700">{activeBlock ? blockLabel(activeBlock) : (language === "ro" ? "Înainte de primul bloc" : "Before the first block")}</p>
                 <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 {activeBlock ? (activeIsQuestion ? (
-                  <div className="flex min-h-[220px] items-center justify-center whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
+                  <div className="flex min-h-full flex-col justify-center gap-4" data-presenter-supplements="inline-v1">
+  <div className="flex min-h-[160px] items-center justify-center whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
+  {supplements.some(item => item.question_id === activeBlock.question_id) && (
+    <details key={activeBlock.id} className="rounded-lg border border-indigo-200 bg-indigo-50 text-slate-900">
+      <summary className="cursor-pointer select-none px-4 py-3 text-sm font-semibold text-indigo-900">
+        {language === "ro" ? "Materiale suplimentare" : "Supplementary content"} ({supplements.filter(item => item.question_id === activeBlock.question_id).length})
+      </summary>
+      <div className="space-y-3 border-t border-indigo-200 p-3">
+        {supplements.filter(item => item.question_id === activeBlock.question_id).map(item => (
+          <div key={item.id} className="rounded-lg border border-slate-200 bg-white p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-bold uppercase text-slate-600">{item.item_type === "reference" ? (language === "ro" ? "Referință biblică" : "Bible reference") : item.item_type === "hint" ? (language === "ro" ? "Indiciu" : "Hint") : (language === "ro" ? "Explicație" : "Explanation")}</span>
+              <span className={item.is_revealed ? "text-xs font-semibold text-emerald-700" : "text-xs text-slate-500"}>
+                {item.is_revealed ? (language === "ro" ? "Dezvăluit" : "Revealed") : (language === "ro" ? "Ascuns" : "Hidden")}
+              </span>
+            </div>
+            <p className="mt-2 whitespace-pre-wrap break-words text-sm">{item.content}</p>
+            <button type="button" disabled={saving || session.status !== "live" || !!busyItem}
+              onClick={() => void toggleSupplement(item)}
+              className="mt-3 min-h-10 rounded-lg border border-indigo-600 bg-white px-3 py-2 text-sm font-semibold text-indigo-800 disabled:opacity-40">
+              {busyItem === item.id ? "..." : item.is_revealed ? (language === "ro" ? "Ascunde" : "Hide") : (language === "ro" ? "Dezvăluie" : "Reveal")}
+            </button>
+          </div>
+        ))}
+      </div>
+    </details>
+  )}
+  {supplementError && <p role="alert" className="text-sm font-medium text-red-700">{supplementError}</p>}
+</div>
                 ) : (
                   <div className="my-auto w-full"><PresentationPreview content={activeBlock.content ?? {}} type={activeBlock.block_type === "poll" || activeBlock.block_type === "question" ? "slide" : activeBlock.block_type} compact /></div>
                 )) : <p>{language === "ro" ? "Începe prezentarea pentru a afișa primul bloc." : "Start presenting to show the first block."}</p>}
@@ -370,6 +398,11 @@ export default function SessionControlClient() {
                   {session.status === "live" && <>
                     <button type="button" disabled={saving || blockPosition === 0} onClick={() => void navigateBlock(-1)} className="min-h-11 rounded-lg border border-indigo-400 px-4 py-2 font-semibold text-indigo-800 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>
                     <button type="button" disabled={saving || blockPosition >= blocks.length} onClick={() => void navigateBlock(1)} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 font-semibold text-white disabled:opacity-40">{language === "ro" ? "Următorul" : "Next"} →</button>
+<button type="button" disabled={saving || blockPosition >= blocks.length} onClick={() => void skipNextBlock()}
+  title={language === "ro" ? "Omite blocul următor, nu blocul deja prezentat." : "Skips the upcoming block, not the currently displayed block."}
+  className="min-h-11 rounded-lg border border-amber-500 bg-amber-50 px-4 py-2 font-semibold text-amber-900 disabled:opacity-40">
+  {language === "ro" ? "Sari peste următorul" : "Skip next"} ↷
+</button>
                   </>}
                 </div>
               </div>
@@ -402,19 +435,7 @@ export default function SessionControlClient() {
                     })}
                   </div>
                 </details>
-                {activeIsQuestion && activeBlock && (supplements.some(item => item.question_id === activeBlock.question_id) || Boolean(supplementError)) && <section className="rounded-xl bg-slate-900 p-4">
-                  <h3 className="font-semibold">{language === "ro" ? "Materiale suplimentare" : "Supplementary content"}</h3>
-                  <div className="mt-3 space-y-3">
-                    {supplements.filter(item => item.question_id === activeBlock.question_id).map(item => <div key={item.id} className="rounded-lg border border-slate-700 p-3">
-                      <p className="text-xs font-semibold uppercase text-slate-300">{item.item_type}</p>
-                      <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.content}</p>
-                      <button type="button" disabled={saving || session.status !== "live" || !!busyItem} onClick={() => void toggleSupplement(item)} className="mt-2 min-h-10 rounded-lg border border-indigo-400 px-3 py-2 text-sm font-semibold disabled:opacity-40">
-                        {busyItem === item.id ? "..." : item.is_revealed ? (language === "ro" ? "Ascunde" : "Hide") : (language === "ro" ? "Dezvăluie" : "Reveal")}
-                      </button></div>)}
-                    {!supplements.some(item => item.question_id === activeBlock.question_id) && <p className="text-sm text-slate-300">{language === "ro" ? "Nu există materiale suplimentare." : "No supplementary content."}</p>}
-                    {supplementError && <p role="alert" className="text-sm text-rose-300">{supplementError}</p>}
-                  </div>
-                </section>}
+
             </div>
           </div>
         </section>
