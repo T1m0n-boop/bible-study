@@ -578,7 +578,7 @@ export default function HostPage() {
             body: block.body.trim(),
             imageUrl: block.imageUrl.trim(),
             background: block.background, textColor: block.textColor, textAlign: block.textAlign,
-            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, imageX: block.imageX, imageY: block.imageY, imageZoom: block.imageZoom, backgroundFit: block.backgroundFit, slideTexts: block.slideTexts, textX: block.textX, textY: block.textY, textWidth: block.textWidth, immersive: block.immersive, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
+            fontSize: block.fontSize, bold: block.bold, italic: block.italic, backgroundImage: block.backgroundImage, backgroundOverlay: block.backgroundOverlay, imageX: block.imageX, imageY: block.imageY, imageZoom: block.imageZoom, backgroundFit: block.backgroundFit, slideTexts: block.slideTexts, textLayout: block.textLayout, textX: block.textX, textY: block.textY, textWidth: block.textWidth, immersive: block.immersive, leaderNotes: block.leaderNotes?.trim() || "", pollOptions: block.type === "poll" ? block.pollOptions?.map(o => o.trim()) : undefined,
           },
         };
       });

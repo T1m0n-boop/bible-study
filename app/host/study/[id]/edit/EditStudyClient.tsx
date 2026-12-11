@@ -396,6 +396,7 @@ export default function EditStudyClient() {
             imageZoom: typeof content.imageZoom === "number" ? content.imageZoom : undefined,
             backgroundFit: content.backgroundFit as PresentationContent["backgroundFit"],
             slideTexts: Array.isArray(content.slideTexts) ? content.slideTexts as PresentationContent["slideTexts"] : undefined,
+            textLayout: content.textLayout === "independent" ? "independent" : "grouped",
             textX: typeof content.textX === "number" ? content.textX : undefined,
             textY: typeof content.textY === "number" ? content.textY : undefined,
             textWidth: typeof content.textWidth === "number" ? content.textWidth : undefined,
@@ -611,7 +612,7 @@ export default function EditStudyClient() {
       const blockRows = draft.blocks.map((b, sort_order) => ({
         study_id: studyId, block_type: b.type, sort_order,
         question_id: b.type === "question" ? b.id : null,
-        content: b.type === "question" ? (() => { const q = draft.questions.find(q => q.id === b.id); return { choiceMode: q?.choiceMode ?? "text", choiceOptions: q?.choiceOptions ?? [] }; })() : { title: b.title.trim(), body: b.body.trim(), imageUrl: b.imageUrl.trim(), background: b.background, textColor: b.textColor, textAlign: b.textAlign, fontSize: b.fontSize, bold: b.bold, italic: b.italic, backgroundImage: b.backgroundImage, backgroundOverlay: b.backgroundOverlay, imageX: b.imageX, imageY: b.imageY, imageZoom: b.imageZoom, backgroundFit: b.backgroundFit, slideTexts: b.slideTexts, textX: b.textX, textY: b.textY, textWidth: b.textWidth, immersive: b.immersive, leaderNotes: b.leaderNotes?.trim() || "", pollOptions: b.type === "poll" ? b.pollOptions?.map(o => o.trim()) : undefined },
+        content: b.type === "question" ? (() => { const q = draft.questions.find(q => q.id === b.id); return { choiceMode: q?.choiceMode ?? "text", choiceOptions: q?.choiceOptions ?? [] }; })() : { title: b.title.trim(), body: b.body.trim(), imageUrl: b.imageUrl.trim(), background: b.background, textColor: b.textColor, textAlign: b.textAlign, fontSize: b.fontSize, bold: b.bold, italic: b.italic, backgroundImage: b.backgroundImage, backgroundOverlay: b.backgroundOverlay, imageX: b.imageX, imageY: b.imageY, imageZoom: b.imageZoom, backgroundFit: b.backgroundFit, slideTexts: b.slideTexts, textLayout: b.textLayout, textX: b.textX, textY: b.textY, textWidth: b.textWidth, immersive: b.immersive, leaderNotes: b.leaderNotes?.trim() || "", pollOptions: b.type === "poll" ? b.pollOptions?.map(o => o.trim()) : undefined },
       }));
       const { error: blockError } = await supabase.from("study_content_blocks").insert(blockRows);
       if (blockError) throw new Error(blockError.message);
