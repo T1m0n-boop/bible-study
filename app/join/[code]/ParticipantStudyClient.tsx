@@ -67,6 +67,26 @@ function getOrCreateParticipantToken(sessionId: string): string {
   return token;
 }
 
+/** Preserve a wide desktop slide composition on narrow mobile screens. */
+function FittedImmersiveSlide({ content }: { content: PresentationContent }) {
+  const boxRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(720);
+  useEffect(() => {
+    const element = boxRef.current;
+    if (!element) return;
+    const measure = () => setWidth(element.getBoundingClientRect().width);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return <div ref={boxRef} className="relative mx-auto w-full max-w-[960px] overflow-hidden rounded-xl" style={{ aspectRatio: "12 / 5" }}>
+    <div className="absolute left-0 top-0 origin-top-left [&>div]:!h-[300px] [&>div]:!min-h-0" style={{ width: 720, height: 300, transform: `scale(${width / 720})` }}>
+      <PresentationPreview content={content} type="slide" compact />
+    </div>
+  </div>;
+}
+
 function ParticipantStudyContent() {
   const { t, language } = useLanguage();
   const [exportFormatOpen, setExportFormatOpen] = useState(false);
@@ -434,6 +454,15 @@ function ParticipantStudyContent() {
     ? leaderPosition : (availableBlocks.some(block => block.position === selectedPosition)
       ? selectedPosition : leaderPosition ?? availableBlocks.at(-1)?.position ?? null);
   const activeIndex = availableBlocks.findIndex(block => block.position === activePosition);
+  const firstFollowScrollRef = useRef("");
+  useEffect(() => {
+    if (!session || session.status !== "live" || !followingLeader || !leaderPosition || !availableBlocks.length) return;
+    if (firstFollowScrollRef.current === session.session_id) return;
+    firstFollowScrollRef.current = session.session_id;
+    const frame = requestAnimationFrame(() => document.getElementById(`block-${leaderPosition}`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
+    return () => cancelAnimationFrame(frame);
+  }, [session?.session_id, session?.status, followingLeader, leaderPosition, availableBlocks.length]);
+
   const activeImmersive = availableBlocks.find(block => block.position === activePosition && block.type === "slide" && block.content?.immersive === true);
   const immersiveOpen = !!activeImmersive && closedImmersiveId !== activeImmersive.id;
   useEffect(() => { setClosedImmersiveId(""); }, [activePosition]);
@@ -750,7 +779,10 @@ function ParticipantStudyContent() {
   return (
     <main className="min-h-screen bg-slate-50 px-3 pb-44 pt-5 text-slate-900 sm:px-6 sm:py-10">
       <div className="mx-auto max-w-3xl">
-        <Link href="/" className="font-medium text-indigo-700 hover:underline">← {t("live.home")}</Link>
+        <details key={`${session.session_id}:${session.status === "waiting"}`} ref={(element) => { if (element && !element.dataset.initialized) { element.open = session.status === "waiting"; element.dataset.initialized = "true"; } }} className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm">
+          <summary className="cursor-pointer font-semibold text-slate-900">{session.study_title}<span className="ml-2 text-xs font-normal text-slate-500">{session.session_name || ""} · {session.status}</span></summary>
+          <div className="mt-3">
+          <Link href="/" className="font-medium text-indigo-700 hover:underline">← {t("live.home")}</Link>
         <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:mt-8 sm:p-6">
           <p className="text-sm text-slate-500">{t("live.welcome")}, {participantName}</p>
           <h1 className="mt-3 break-words text-2xl font-bold sm:text-3xl">{session.study_title}</h1>
@@ -817,6 +849,7 @@ function ParticipantStudyContent() {
           </p>
         )}
         {session.status === "ended" && <p className="mt-5 rounded-lg border border-slate-200 bg-white p-4 text-slate-700">{t("live.endedInfo")}</p>}
+        </div></details>
         {availableBlocks.length > 0 && (
           <section className="mt-5 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:p-6">
             <h2 className="text-sm font-semibold text-slate-700">{t("live.questionDisplay")}</h2>
@@ -995,8 +1028,8 @@ function ParticipantStudyContent() {
             {language === "ro" ? "Închide ecranul complet" : "Exit expanded view"} ✕
           </button>
         </header>
-        <div className="min-h-0 flex-1 overflow-auto p-2 sm:p-4">
-          <PresentationPreview content={activeImmersive.content ?? {}} type="slide" />
+        <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-2 sm:p-4">
+          <FittedImmersiveSlide content={activeImmersive.content ?? {}} />
         </div>
         <nav className="grid shrink-0 grid-cols-3 gap-2 bg-slate-900 p-3" aria-label={language === "ro" ? "Navigare în studiu" : "Study navigation"}>
           <button type="button" disabled={activeIndex <= 0} onClick={() => { const prev = availableBlocks[activeIndex - 1]; if (prev) { setClosedImmersiveId(""); navigateBlock(prev.position); } }} className="min-h-11 rounded border border-white/40 px-2 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>

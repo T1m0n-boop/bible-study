@@ -511,7 +511,7 @@ export default function EditStudyClient() {
     if (!draft.blocks.length) { setMessage(tr("Add at least one content block.")); return; }
     if (draft.questions.some(q => !q.text.trim())) { setMessage(tr("Please complete all questions.")); return; }
     for (const b of draft.blocks) {
-      if (b.type === "slide" && !(Array.isArray(b.slideTexts) ? b.slideTexts.some(section => section.text.trim()) : (b.title.trim() || b.body.trim()))) { setMessage(tr("Each slide needs a title or text.")); return; }
+      if (b.type === "slide" && !(b.backgroundImage?.trim() || (Array.isArray(b.slideTexts) ? b.slideTexts.some(section => section.text.trim()) : (b.title.trim() || b.body.trim())))) { setMessage(tr("Each slide needs a title or text.")); return; }
       if (b.type === "poll" && (!b.title.trim() || !Array.isArray(b.pollOptions) || b.pollOptions.length < 2 || b.pollOptions.length > 8 || b.pollOptions.some(o => !o.trim()) || new Set(b.pollOptions.map(o => o.trim().toLowerCase())).size !== b.pollOptions.length)) { setMessage(language === "ro" ? "Completează întrebarea și 2–8 variante distincte pentru sondaj." : "Complete the poll question and 2–8 distinct options."); return; }
       if (b.type === "text" && !b.body.trim()) { setMessage(tr("Each text section needs content.")); return; }
       if (b.type === "image") {
@@ -645,6 +645,16 @@ export default function EditStudyClient() {
     <div className="mx-auto max-w-3xl px-4 pb-36 pt-8 sm:px-6 sm:py-10">
       <h1 className="mb-2 text-3xl font-bold">{tr("Edit Bible Study")}</h1>
       <div className="sticky top-2 z-40 mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-indigo-300 bg-indigo-50/95 p-2 shadow-md backdrop-blur-sm sm:top-4" role="group" aria-label={language === "ro" ? "Istoricul modificărilor" : "Edit history"}>
+        <details className="relative order-first sm:order-none">
+          <summary className="flex min-h-11 cursor-pointer items-center rounded-lg border border-indigo-600 bg-white px-3 py-2 text-sm font-semibold text-indigo-800">{language === "ro" ? "☷ Cuprins" : "☷ Outline"} ({draft.blocks.length})</summary>
+          <nav aria-label={language === "ro" ? "Cuprinsul studiului" : "Study outline"} className="absolute left-0 top-full z-[65] mt-2 max-h-[60dvh] w-[min(85vw,360px)] space-y-1 overflow-y-auto rounded-xl border border-indigo-200 bg-white p-2 shadow-2xl">
+            {draft.blocks.map((item, index) => {
+              const question = item.type === "question" ? draft.questions.find(q => q.id === item.id) : null;
+              const title = question?.text || (item.type === "slide" ? (item?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || item?.title?.trim() || item?.body?.trim() || (item?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : item.title) || item.type;
+              return <button key={item.id} type="button" onClick={event => { jumpToBlock(item.id); event.currentTarget.closest("details")?.removeAttribute("open"); }} className="block w-full truncate rounded-lg px-3 py-2 text-left text-sm text-slate-800 hover:bg-indigo-50" title={title}>{index + 1}. {title.slice(0, 100)}</button>;
+            })}
+          </nav>
+        </details>
         <button type="button" disabled={!history.canUndo} onClick={history.undo} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600">↶ {language === "ro" ? "Anulează" : "Undo"}</button>
         <button type="button" disabled={!history.canRedo} onClick={history.redo} className="min-h-11 rounded-lg bg-indigo-700 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:bg-slate-300 disabled:text-slate-600">↷ {language === "ro" ? "Refă" : "Redo"}</button>
         <a href="#study-editor-blocks" className="min-h-11 rounded-lg border border-indigo-600 bg-white px-4 py-2 text-sm font-semibold text-indigo-800 sm:hidden">{language === "ro" ? "Salt la blocuri ↓" : "Jump to blocks ↓"}</a>
@@ -734,7 +744,7 @@ export default function EditStudyClient() {
             const query = studySearch.trim().toLocaleLowerCase();
             const matches = draft.blocks.map((block, index) => {
               const question = block.type === "question" ? draft.questions.find(q => q.id === block.id) : null;
-              const title = question?.text || block.title || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type);
+              const title = question?.text || (block.type === "slide" ? (block?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || block?.title?.trim() || block?.body?.trim() || (block?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : block.title) || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type);
               const searchable = [title, block.body, block.leaderNotes, question?.leader_notes,
                 question?.supplements ? JSON.stringify(question.supplements) : "",
                 question?.table_config ? JSON.stringify(question.table_config) : "",
@@ -757,7 +767,7 @@ export default function EditStudyClient() {
           <nav aria-label={language === "ro" ? "Cuprinsul studiului" : "Study outline"} className="mt-3 flex max-h-44 flex-wrap gap-2 overflow-y-auto">
             {draft.blocks.map((item, index) => {
               const question = item.type === "question" ? draft.questions.find(q => q.id === item.id) : null;
-              const title = question?.text || item.title || (item.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : item.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : item.type);
+              const title = question?.text || (item.type === "slide" ? (item?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || item?.title?.trim() || item?.body?.trim() || (item?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : item.title) || (item.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : item.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : item.type);
               return <button key={item.id} type="button" onClick={() => jumpToBlock(item.id)} title={title}
                 className="max-w-full truncate rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-indigo-800 hover:bg-indigo-100">{index + 1}. {title.slice(0, 40)}</button>;
             })}
@@ -842,7 +852,7 @@ export default function EditStudyClient() {
           </div>;
         })}
         <div className="hidden flex-wrap gap-2 sm:flex">
-          {(["question", "slide", "image", "poll"] as const).map(type => <button key={type} type="button" disabled={saving || hasSessions || studyLocked || futureFormat} onClick={() => addBlock(type)} className="rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50">{type === "poll" ? (language === "ro" ? "+ Adaugă sondaj" : "+ Add poll") : `+ ${tr("Add")} ${tr(type)}`}</button>)}
+          {(["question", "slide", "poll"] as const).map(type => <button key={type} type="button" disabled={saving || hasSessions || studyLocked || futureFormat} onClick={() => addBlock(type)} className="rounded-lg border border-indigo-600 px-4 py-2 font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50">{type === "poll" ? (language === "ro" ? "+ Adaugă sondaj" : "+ Add poll") : `+ ${tr("Add")} ${tr(type)}`}</button>)}
         </div>
       </section>
       <div className="mt-10 flex flex-wrap items-center gap-4">
@@ -872,7 +882,7 @@ export default function EditStudyClient() {
               <option value="">{language === "ro" ? `Cuprins (${draft.blocks.length} blocuri)` : `Outline (${draft.blocks.length} blocks)`}</option>
               {draft.blocks.map((block, index) => {
                 const question = block.type === "question" ? draft.questions.find(q => q.id === block.id) : null;
-                const title = question?.text || block.title || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : block.type);
+                const title = question?.text || (block.type === "slide" ? (block?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || block?.title?.trim() || block?.body?.trim() || (block?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : block.title) || (block.type === "question" ? (language === "ro" ? "Întrebare" : "Question") : block.type === "poll" ? (language === "ro" ? "Sondaj" : "Poll") : block.type);
                 return <option key={block.id} value={block.id}>{index + 1}. {title.slice(0, 60)}</option>;
               })}
             </select>
@@ -885,12 +895,11 @@ export default function EditStudyClient() {
             </button>
           </label>
           <div className="grid grid-cols-4 gap-1.5">
-            {(["question", "slide", "image", "poll"] as const).map(type => (
+            {(["question", "slide", "poll"] as const).map(type => (
               <button key={type} type="button" disabled={saving || hasSessions || studyLocked || futureFormat || formatVersion < CURRENT_STUDY_FORMAT || uploadingCount > 0} onClick={() => addBlock(type)}
                 className="rounded-lg bg-indigo-50 px-1 py-2 text-xs font-semibold text-indigo-800 ring-1 ring-inset ring-indigo-200 disabled:opacity-40">
                 <span aria-hidden="true">＋</span> {type === "question" ? (language === "ro" ? "Întrebare" : "Question")
                   : type === "slide" ? "Slide"
-                  : type === "image" ? (language === "ro" ? "Imagine" : "Image")
                   : (language === "ro" ? "Sondaj" : "Poll")}
               </button>
             ))}

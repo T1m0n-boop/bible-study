@@ -224,6 +224,7 @@ export default function SessionControlClient() {
       setError(updateError?.message ?? t("hostSession.updateFailed"));
     } else {
       setSession(data as Session);
+      if (updates.status === "live") setPresenterMode(true);
       void loadParticipants();
     }
     setSaving(false);
@@ -371,6 +372,32 @@ export default function SessionControlClient() {
                 </div>
               </div>
               <aside className="min-w-0 space-y-4">
+                <details className="rounded-xl bg-slate-900 p-4">
+                  <summary className="cursor-pointer font-semibold">{language === "ro" ? "☷ Cuprinsul prezentării" : "☷ Presentation overview"} ({blocks.length})</summary>
+                  <div className="mt-3 max-h-[50dvh] space-y-2 overflow-y-auto">
+                    {blocks.map((block, index) => {
+                      const position = index + 1;
+                      const text = block.block_type === "question" ? questions.find(q => q.id === block.question_id)?.question_text : (block.block_type === "slide" ? (block.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || block.content?.title?.trim() || block.content?.body?.trim() || (block.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (block.content?.title || block.content?.body));
+                      return <button key={block.id} type="button" disabled={saving || session.status !== "live" || skippedPositions.includes(position)} onClick={() => void jumpToBlock(position)} aria-current={blockPosition === position ? "step" : undefined} className={`w-full rounded-lg border px-3 py-2 text-left text-sm disabled:opacity-40 ${blockPosition === position ? "border-indigo-400 bg-indigo-950" : "border-slate-700 hover:bg-slate-800"}`}>
+                        <strong>{position}. {blockLabel(block)}</strong><span className="mt-1 block truncate text-slate-300">{text || (language === "ro" ? "Fără titlu" : "Untitled")}</span>
+                      </button>;
+                    })}
+                  </div>
+                </details>
+                {activeIsQuestion && activeBlock && <section className="rounded-xl bg-slate-900 p-4">
+                  <h3 className="font-semibold">{language === "ro" ? "Materiale suplimentare" : "Supplementary content"}</h3>
+                  <div className="mt-3 space-y-3">
+                    {supplements.filter(item => item.question_id === activeBlock.question_id).map(item => <div key={item.id} className="rounded-lg border border-slate-700 p-3">
+                      <p className="text-xs font-semibold uppercase text-slate-300">{item.item_type}</p>
+                      <p className="mt-1 whitespace-pre-wrap break-words text-sm">{item.content}</p>
+                      <button type="button" disabled={saving || session.status !== "live" || !!busyItem} onClick={() => void toggleSupplement(item)} className="mt-2 min-h-10 rounded-lg border border-indigo-400 px-3 py-2 text-sm font-semibold disabled:opacity-40">
+                        {busyItem === item.id ? "..." : item.is_revealed ? (language === "ro" ? "Ascunde" : "Hide") : (language === "ro" ? "Dezvăluie" : "Reveal")}
+                      </button></div>)}
+                    {!supplements.some(item => item.question_id === activeBlock.question_id) && <p className="text-sm text-slate-300">{language === "ro" ? "Nu există materiale suplimentare." : "No supplementary content."}</p>}
+                    {supplementError && <p role="alert" className="text-sm text-rose-300">{supplementError}</p>}
+                  </div>
+                </section>}
+                
                 <div className="rounded-xl bg-slate-900 p-5">
                   <h3 className="mb-3 text-lg font-bold">{language === "ro" ? "Notițe private pentru leader" : "Private leader notes"}</h3>
                   {study.leader_notes?.trim() && <div className="mb-4 border-b border-slate-700 pb-4"><p className="mb-1 text-xs font-semibold uppercase text-slate-400">{language === "ro" ? "Generale" : "General"}</p><p className="whitespace-pre-wrap break-words text-sm">{study.leader_notes}</p></div>}
@@ -381,7 +408,7 @@ export default function SessionControlClient() {
                 <div className="rounded-xl bg-slate-900 p-5">
                   <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">{language === "ro" ? "Urmează" : "Up next"}</h3>
                   <p className="mt-2 break-words font-semibold">{upcomingBlock ? blockLabel(upcomingBlock) : (language === "ro" ? "Sfârșitul studiului" : "End of study")}</p>
-                  {upcomingBlock && <p className="mt-1 break-words text-sm text-slate-300">{upcomingBlock.block_type === "question" ? questions.find(q => q.id === upcomingBlock.question_id)?.question_text : (upcomingBlock.content?.title || upcomingBlock.content?.body || "")}</p>}
+                  {upcomingBlock && <p className="mt-1 break-words text-sm text-slate-300">{upcomingBlock.block_type === "question" ? questions.find(q => q.id === upcomingBlock.question_id)?.question_text : (upcomingBlock.block_type === "slide" ? (upcomingBlock.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || upcomingBlock.content?.title?.trim() || upcomingBlock.content?.body?.trim() || (upcomingBlock.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (upcomingBlock.content?.title || upcomingBlock.content?.body || ""))}</p>}
                 </div>
                 <p className="text-xs text-slate-300">{language === "ro" ? "Revino la panoul principal pentru sondaje, răspunsuri și comenzi avansate. Notițele rămân private." : "Exit presenter view to manage polls, responses and advanced controls. Notes remain private."}</p>
               </aside>
@@ -582,7 +609,7 @@ export default function SessionControlClient() {
                     const position = index + 1;
                     const title = block.block_type === "question"
                       ? questions.find(q => q.id === block.question_id)?.question_text
-                      : (block.content?.title || block.content?.body);
+                      : (block.block_type === "slide" ? (block.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || block.content?.title?.trim() || block.content?.body?.trim() || (block.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (block.content?.title || block.content?.body));
                     return (
                       <button key={block.id} type="button" disabled={saving || skippedPositions.includes(position)} title={skippedPositions.includes(position) ? (language === "ro" ? "Restabilește mai întâi acest bloc" : "Restore this block first") : undefined} onClick={() => void jumpToBlock(position)}
                         aria-current={blockPosition === position ? "step" : undefined}
