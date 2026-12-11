@@ -355,15 +355,17 @@ export default function SessionControlClient() {
                 ✕ {language === "ro" ? "Ieșire din modul prezentator" : "Exit presenter view"}
               </button>
             </header>
-            <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(260px,2fr)]">
-              <div className="min-w-0 rounded-xl bg-white p-4 text-slate-900 sm:p-6">
-                <p className="mb-3 text-sm font-bold text-indigo-700">{activeBlock ? blockLabel(activeBlock) : (language === "ro" ? "Înainte de primul bloc" : "Before the first block")}</p>
+            <div data-presenter-layout="v2" className="grid items-start gap-4 lg:grid-cols-[minmax(0,3fr)_minmax(320px,2fr)] lg:items-stretch">
+              <div className="flex min-w-0 flex-col rounded-xl bg-white p-4 text-slate-900 lg:h-[460px] sm:p-6">
+                <p className="mb-3 shrink-0 text-sm font-bold text-indigo-700">{activeBlock ? blockLabel(activeBlock) : (language === "ro" ? "Înainte de primul bloc" : "Before the first block")}</p>
+                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
                 {activeBlock ? (activeIsQuestion ? (
-                  <div className="whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
+                  <div className="flex min-h-[220px] items-center justify-center whitespace-pre-wrap break-words text-xl font-semibold">{questions.find(q => q.id === activeBlock.question_id)?.question_text}</div>
                 ) : (
-                  <PresentationPreview content={activeBlock.content ?? {}} type={activeBlock.block_type === "poll" || activeBlock.block_type === "question" ? "slide" : activeBlock.block_type} compact />
+                  <div className="my-auto w-full"><PresentationPreview content={activeBlock.content ?? {}} type={activeBlock.block_type === "poll" || activeBlock.block_type === "question" ? "slide" : activeBlock.block_type} compact /></div>
                 )) : <p>{language === "ro" ? "Începe prezentarea pentru a afișa primul bloc." : "Start presenting to show the first block."}</p>}
-                <div className="mt-5 flex flex-wrap gap-2 border-t border-slate-200 pt-4">
+                </div>
+                <div className="mt-5 flex shrink-0 flex-wrap gap-2 border-t border-slate-200 pt-4">
                   {session.status === "waiting" && <button type="button" disabled={saving} onClick={() => void updateSession({ status: "live" })} className="min-h-11 rounded-lg bg-indigo-600 px-4 py-2 font-semibold text-white disabled:opacity-40">{language === "ro" ? "Începe studiul" : "Start study"}</button>}
                   {session.status === "live" && <>
                     <button type="button" disabled={saving || blockPosition === 0} onClick={() => void navigateBlock(-1)} className="min-h-11 rounded-lg border border-indigo-400 px-4 py-2 font-semibold text-indigo-800 disabled:opacity-40">← {language === "ro" ? "Înapoi" : "Previous"}</button>
@@ -371,10 +373,26 @@ export default function SessionControlClient() {
                   </>}
                 </div>
               </div>
-              <aside className="min-w-0 space-y-4">
+              <aside className="min-w-0 space-y-4 lg:flex lg:h-[460px] lg:flex-col lg:gap-4 lg:space-y-0">
+                <div className="rounded-xl bg-slate-900 p-5 lg:min-h-0 lg:flex-1 lg:overflow-y-auto">
+                  <h3 className="mb-3 text-lg font-bold">{language === "ro" ? "Notițe private pentru leader" : "Private leader notes"}</h3>
+                  {study.leader_notes?.trim() && <div className="mb-4 border-b border-slate-700 pb-4"><p className="mb-1 text-xs font-semibold uppercase text-slate-400">{language === "ro" ? "Generale" : "General"}</p><p className="whitespace-pre-wrap break-words text-sm">{study.leader_notes}</p></div>}
+                  <p className="whitespace-pre-wrap break-words text-sm text-slate-200">{activeBlock?.block_type === "question"
+                    ? questions.find(q => q.id === activeBlock.question_id)?.leader_notes || (language === "ro" ? "Nu există notițe pentru această întrebare." : "No notes for this question.")
+                    : activeBlock?.content?.leaderNotes || (language === "ro" ? "Nu există notițe pentru acest bloc." : "No notes for this block.")}</p>
+                </div>
+                <div className="rounded-xl bg-slate-900 p-5">
+                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">{language === "ro" ? "Urmează" : "Up next"}</h3>
+                  <p className="mt-2 break-words font-semibold">{upcomingBlock ? blockLabel(upcomingBlock) : (language === "ro" ? "Sfârșitul studiului" : "End of study")}</p>
+                  {upcomingBlock && <p className="mt-1 break-words text-sm text-slate-300">{upcomingBlock.block_type === "question" ? questions.find(q => q.id === upcomingBlock.question_id)?.question_text : (upcomingBlock.block_type === "slide" ? (upcomingBlock.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || upcomingBlock.content?.title?.trim() || upcomingBlock.content?.body?.trim() || (upcomingBlock.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (upcomingBlock.content?.title || upcomingBlock.content?.body || ""))}</p>}
+                </div>
+                <p className="shrink-0 text-xs text-slate-300">{language === "ro" ? "Revino la panoul principal pentru sondaje, răspunsuri și comenzi avansate. Notițele rămân private." : "Exit presenter view to manage polls, responses and advanced controls. Notes remain private."}</p>
+              </aside>
+            </div>
+            <div className="space-y-4">
                 <details className="rounded-xl bg-slate-900 p-4">
                   <summary className="cursor-pointer font-semibold">{language === "ro" ? "☷ Cuprinsul prezentării" : "☷ Presentation overview"} ({blocks.length})</summary>
-                  <div className="mt-3 max-h-[50dvh] space-y-2 overflow-y-auto">
+                  <div className="mt-3 grid max-h-[50dvh] gap-2 overflow-y-auto sm:grid-cols-2 lg:grid-cols-3">
                     {blocks.map((block, index) => {
                       const position = index + 1;
                       const text = block.block_type === "question" ? questions.find(q => q.id === block.question_id)?.question_text : (block.block_type === "slide" ? (block.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || block.content?.title?.trim() || block.content?.body?.trim() || (block.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (block.content?.title || block.content?.body));
@@ -384,7 +402,7 @@ export default function SessionControlClient() {
                     })}
                   </div>
                 </details>
-                {activeIsQuestion && activeBlock && <section className="rounded-xl bg-slate-900 p-4">
+                {activeIsQuestion && activeBlock && (supplements.some(item => item.question_id === activeBlock.question_id) || Boolean(supplementError)) && <section className="rounded-xl bg-slate-900 p-4">
                   <h3 className="font-semibold">{language === "ro" ? "Materiale suplimentare" : "Supplementary content"}</h3>
                   <div className="mt-3 space-y-3">
                     {supplements.filter(item => item.question_id === activeBlock.question_id).map(item => <div key={item.id} className="rounded-lg border border-slate-700 p-3">
@@ -397,21 +415,6 @@ export default function SessionControlClient() {
                     {supplementError && <p role="alert" className="text-sm text-rose-300">{supplementError}</p>}
                   </div>
                 </section>}
-                
-                <div className="rounded-xl bg-slate-900 p-5">
-                  <h3 className="mb-3 text-lg font-bold">{language === "ro" ? "Notițe private pentru leader" : "Private leader notes"}</h3>
-                  {study.leader_notes?.trim() && <div className="mb-4 border-b border-slate-700 pb-4"><p className="mb-1 text-xs font-semibold uppercase text-slate-400">{language === "ro" ? "Generale" : "General"}</p><p className="whitespace-pre-wrap break-words text-sm">{study.leader_notes}</p></div>}
-                  <p className="whitespace-pre-wrap break-words text-sm text-slate-200">{activeBlock?.block_type === "question"
-                    ? questions.find(q => q.id === activeBlock.question_id)?.leader_notes || (language === "ro" ? "Nu există notițe pentru această întrebare." : "No notes for this question.")
-                    : activeBlock?.content?.leaderNotes || (language === "ro" ? "Nu există notițe pentru acest bloc." : "No notes for this block.")}</p>
-                </div>
-                <div className="rounded-xl bg-slate-900 p-5">
-                  <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">{language === "ro" ? "Urmează" : "Up next"}</h3>
-                  <p className="mt-2 break-words font-semibold">{upcomingBlock ? blockLabel(upcomingBlock) : (language === "ro" ? "Sfârșitul studiului" : "End of study")}</p>
-                  {upcomingBlock && <p className="mt-1 break-words text-sm text-slate-300">{upcomingBlock.block_type === "question" ? questions.find(q => q.id === upcomingBlock.question_id)?.question_text : (upcomingBlock.block_type === "slide" ? (upcomingBlock.content?.slideTexts?.find(section => section.text?.trim())?.text?.trim() || upcomingBlock.content?.title?.trim() || upcomingBlock.content?.body?.trim() || (upcomingBlock.content?.backgroundImage ? (language === "ro" ? "Imagine fără text" : "Image-only slide") : "")) : (upcomingBlock.content?.title || upcomingBlock.content?.body || ""))}</p>}
-                </div>
-                <p className="text-xs text-slate-300">{language === "ro" ? "Revino la panoul principal pentru sondaje, răspunsuri și comenzi avansate. Notițele rămân private." : "Exit presenter view to manage polls, responses and advanced controls. Notes remain private."}</p>
-              </aside>
             </div>
           </div>
         </section>
